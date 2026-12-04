@@ -21,6 +21,7 @@ typedef struct
     line_point_t left;
     line_point_t straight;
     line_point_t right;
+    line_point_t center;    /* Candidate center, valid when valid != 0. */
 } junction_result_t;
 
 extern line_point_t points[MT9V03X_1_H / LINE_DETECT_ROW_STEP]; // 记录每行的白线中心点

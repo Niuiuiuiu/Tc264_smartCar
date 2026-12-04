@@ -173,5 +173,10 @@ uint8_t junction_detect(uint8_t image[MT9V03X_1_H][MT9V03X_1_W]){
         junction_result.straight = best_straight_point;
         junction_result.exit_mask |= 0x02;
     }
+    if (junction_result.valid)
+    {
+        junction_result.center.col = candidate.col;
+        junction_result.center.row = candidate.row;
+    }
     return junction_result.valid;
 }

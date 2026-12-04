@@ -84,6 +84,8 @@ soft_iic_info_struct mt9v03x_iic_struct_2;
 uint8   mt9v03x_dma_state[2];
 uint8   mt9v03x_gather_flag;
 uint32  mt9v03x_time[2];
+volatile uint32 mt9v03x_frame_tick_1;
+static uint8 mt9v03x_frame_hold_1;
 
 
 // 需要配置到摄像头的数据 不允许在这修改参数
@@ -123,7 +125,7 @@ uint32  mt9v03x_time[2];
 //  返回参数      void
 //  使用示例      mt9v03x_dma_restart_1();
 //-------------------------------------------------------------------------------------------------------------------
-static void mt9v03x_dma_restart_1(void)
+static void mt9v03x_dma_prepare_1(void)
 {
     dma_disable(MT9V03X_1_DMA_CH);
     IfxDma_resetChannel(&MODULE_DMA, MT9V03X_1_DMA_CH);
@@ -133,6 +135,11 @@ static void mt9v03x_dma_restart_1(void)
              MT9V03X_1_PCLK_PIN,
              EXTI_TRIGGER_FALLING,
              MT9V03X_1_IMAGE_SIZE);           // 如果超频到300M 倒数第二个参数请设置为FALLING
+}
+
+static void mt9v03x_dma_restart_1(void)
+{
+    mt9v03x_dma_prepare_1();
     dma_enable(MT9V03X_1_DMA_CH);
 }
 
@@ -155,6 +162,12 @@ static void mt9v03x_dma_restart_2(void)
     dma_enable(MT9V03X_2_DMA_CH);
 }
 
+void mt9v03x_enable_frame_hold_1(void)
+{
+    mt9v03x_frame_hold_1 = 1U;
+    mt9v03x_finish_flag_1 = 0U;
+}
+
 //-------------------------------------------------------------------------------------------------------------------
 //  函数简介      MT9V03X摄像头场中断
 //  参数说明      void
@@ -167,8 +180,19 @@ static void mt9v03x_vsync_handler_1(void)
     uint32 temp_time = 0;
     static uint32 mt9v03x_fps_count = 0;
 
+    uint8 hold = (camera_work_type == mt9v03x_1 && mt9v03x_frame_hold_1);
+
     if(gpio_get_level(P33_7))
     {
+        if (hold)
+        {
+            if (!mt9v03x_finish_flag_1 && mt9v03x_gather_flag == 0U)
+            {
+                dma_enable(MT9V03X_1_DMA_CH);
+                mt9v03x_gather_flag = 1U;
+            }
+            return;
+        }
         if(camera_work_type == mt9v03x_double && mt9v03x_dma_state[0] && gpio_get_level(P10_3) == 0)
         {
             mt9v03x_dma_state[0] = 0;
@@ -204,7 +228,14 @@ static void mt9v03x_vsync_handler_1(void)
             }
             else
             {
-                mt9v03x_dma_restart_1();
+                if (hold)
+                {
+                    mt9v03x_frame_tick_1 = IfxStm_getLower(&MODULE_STM0);
+                    /* Prepare during blanking; do not enable writes to the held frame. */
+                    mt9v03x_dma_prepare_1();
+                    mt9v03x_gather_flag = 0U;
+                }
+                else mt9v03x_dma_restart_1();
             }
 
             module_num = IfxStm_getAddress((IfxStm_Index)(IfxCpu_getCoreId()));
@@ -393,6 +424,11 @@ uint8 mt9v03x_double_init(m9v03x_double_init_type_enum init_type)
 
                 mt9v03x_link_list_num_1 = camera_init(MT9V03X_1_DATA_ADD, mt9v03x_image_1[0], MT9V03X_1_IMAGE_SIZE);
 
+                if (mt9v03x_frame_hold_1)
+                {
+                    mt9v03x_gather_flag = 0U;
+                    mt9v03x_dma_prepare_1();
+                }
                 IfxDma_disableChannelInterrupt(&MODULE_DMA, MT9V03X_1_DMA_CH);
             }while(0);
         }break;

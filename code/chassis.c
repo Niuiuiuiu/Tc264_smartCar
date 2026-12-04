@@ -15,6 +15,16 @@ void chassis_init(void)
     motor_ctrl_init();
 }
 
+void chassis_stop(void)
+{
+    drv_motor_set_duty(&motor_left.info, 0U);
+    drv_motor_set_duty(&motor_right.info, 0U);
+    lib_pid_reset(&motor_left.pid);
+    lib_pid_reset(&motor_right.pid);
+    drv_motor_get_encoder(&motor_left.info);
+    drv_motor_get_encoder(&motor_right.info);
+}
+
 void chassis_ctrl(float target_vel,float target_omega, float dt){
 
     float target_speed_left = ((target_vel - target_omega * 

@@ -44,6 +44,7 @@
 // **************************** 代码区域 ****************************
 #include "drv_motor.h"
 #include "motor_ctrl.h"
+#include "line_follow_task.h"
 extern motor_ctrl_t motor_left;
 extern motor_ctrl_t motor_right;
 
@@ -58,6 +59,14 @@ int core0_main(void)
 
     // 此处编写用户代码 例如外设初始化代码等
     cpu_wait_event_ready();         // 等待所有核心初始化完毕
+#if LINE_FOLLOW_ENABLE
+    line_follow_task_init();
+    pit_ms_init(CCU60_CH0, LINE_FOLLOW_CONTROL_MS);
+    while (TRUE)
+    {
+        line_follow_task_poll();
+    }
+#else
     const uint8 tail[4] = {0x00U, 0x00U, 0x80U, 0x7FU};
     memset(mt9v03x_image_1, 0xA5, sizeof(mt9v03x_image_1));
     state = mt9v03x_double_init(mt9v03x_1); // 初始化摄像头1
@@ -102,6 +111,7 @@ int core0_main(void)
 
         // 此处编写需要循环执行的代码
     }
+#endif
 }
 
 #pragma section all restore

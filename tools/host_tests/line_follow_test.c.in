@@ -1,0 +1,197 @@
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "IfxStm.h"
+#include "IfxStm_reg.h"
+#include "zf_common_interrupt.h"
+#include "chassis.h"
+#include "pure_pursuit.h"
+#include "line_follow_task.h"
+
+static const pure_pursuit_config_t config = {0.5f, 0.4f, 0.2f, 0.8f, 3U};
+
+static void close_to(float actual, float expected)
+{
+    assert(fabsf(actual - expected) < 1e-5f);
+}
+
+static void test_pursuit(void)
+{
+    pure_pursuit_state_t state = {0};
+    pure_pursuit_command_t cmd;
+    ipm_ground_point_t path[] = {{0.2f, 0.0f}, {0.7f, 0.0f}};
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_TRACK);
+    close_to(cmd.target_vel, 0.4f);
+    close_to(cmd.target_omega, 0.0f);
+
+    path[0].y = path[1].y = 0.1f;
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_TRACK);
+    close_to(cmd.target_omega, 0.32f); /* Interpolated at radius 0.5 m. */
+    path[0].y = path[1].y = -0.1f;
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_TRACK);
+    close_to(cmd.target_omega, -0.32f);
+
+    path[0] = (ipm_ground_point_t){0.25f, 0.0f};
+    assert(pure_pursuit_update(&state, &config, path, 1, NULL, &cmd) == PURE_PURSUIT_TRACK);
+    close_to(cmd.target_vel, 0.2f);
+    path[0] = (ipm_ground_point_t){0.1f, 0.1f};
+    assert(pure_pursuit_update(&state, &config, path, 1, NULL, &cmd) == PURE_PURSUIT_TRACK);
+    close_to(cmd.target_omega, config.max_omega_radps);
+    close_to(cmd.target_vel, 0.08f);
+
+    path[0] = (ipm_ground_point_t){-0.2f, 0.0f};
+    path[1] = (ipm_ground_point_t){0.2f, NAN};
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_STOP);
+    close_to(cmd.target_vel, 0.0f);
+    close_to(cmd.target_omega, 0.0f);
+}
+
+static void test_junction(void)
+{
+    pure_pursuit_state_t state = {0};
+    pure_pursuit_command_t cmd;
+    const ipm_ground_point_t path[] = {{0.2f, 0.0f}, {0.3f, 0.0f}};
+    pure_pursuit_junction_t junction = {
+        1, 7, {0.3f, 0.2f}, {0.6f, 0.0f}, {0.3f, -0.2f}
+    };
+    assert(pure_pursuit_update(&state, &config, path, 2, &junction, &cmd) == PURE_PURSUIT_JUNCTION);
+    assert(state.locked_exit == PURE_PURSUIT_EXIT_STRAIGHT);
+    close_to(cmd.target_vel, 0.2f);
+    close_to(cmd.target_omega, 0.0f);
+
+    junction.exit_mask = PURE_PURSUIT_EXIT_LEFT | PURE_PURSUIT_EXIT_RIGHT;
+    assert(pure_pursuit_update(&state, &config, path, 2, &junction, &cmd) == PURE_PURSUIT_STOP);
+    assert(state.locked_exit == PURE_PURSUIT_EXIT_STRAIGHT);
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_STOP);
+    assert(pure_pursuit_update(&state, &config, NULL, 0, NULL, &cmd) == PURE_PURSUIT_STOP);
+    assert(state.clear_frames == 0U);
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_STOP);
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_STOP);
+    assert(pure_pursuit_update(&state, &config, path, 2, NULL, &cmd) == PURE_PURSUIT_TRACK);
+    assert(state.locked_exit == 0U);
+
+    assert(pure_pursuit_update(&state, &config, path, 2, &junction, &cmd) == PURE_PURSUIT_JUNCTION);
+    assert(state.locked_exit == PURE_PURSUIT_EXIT_LEFT && cmd.target_omega > 0.0f);
+    junction.exit_mask |= PURE_PURSUIT_EXIT_STRAIGHT;
+    assert(pure_pursuit_update(&state, &config, path, 2, &junction, &cmd) == PURE_PURSUIT_JUNCTION);
+    assert(state.locked_exit == PURE_PURSUIT_EXIT_LEFT);
+
+    state = (pure_pursuit_state_t){0};
+    junction.left.x = -0.2f;
+    junction.straight.y = NAN;
+    assert(pure_pursuit_update(&state, &config, path, 2, &junction, &cmd) == PURE_PURSUIT_JUNCTION);
+    assert(state.locked_exit == PURE_PURSUIT_EXIT_RIGHT && cmd.target_omega < 0.0f);
+    junction.exit_mask = 0U;
+    assert(pure_pursuit_update(&state, &config, path, 2, &junction, &cmd) == PURE_PURSUIT_STOP);
+    close_to(cmd.target_vel, 0.0f);
+    close_to(cmd.target_omega, 0.0f);
+}
+
+int MODULE_STM0;
+volatile uint8_t mt9v03x_finish_flag_1;
+volatile uint32_t mt9v03x_frame_tick_1;
+uint8_t mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];
+static uint32_t ticks;
+static uint8_t camera_error;
+static uint8_t frame_hold;
+static uint32 irq_mask;
+static unsigned int drives;
+static unsigned int stops;
+static float last_v;
+static float last_omega;
+static float last_dt;
+
+uint32_t IfxStm_getLower(int *module) { assert(module == &MODULE_STM0); return ticks; }
+float IfxStm_getFrequency(int *module) { assert(module == &MODULE_STM0); return 1000.0f; }
+uint32 interrupt_global_disable(void) { assert(irq_mask == 0); return irq_mask++; }
+void interrupt_global_enable(uint32 mask) { assert(mask == 0 && irq_mask == 1); irq_mask = mask; }
+void mt9v03x_enable_frame_hold_1(void) { frame_hold = 1; mt9v03x_finish_flag_1 = 0; }
+uint8_t mt9v03x_double_init(int mode) { assert(mode == mt9v03x_1 && frame_hold); return camera_error; }
+void chassis_init(void) { drives = stops = 0; frame_hold = 0; }
+void chassis_stop(void) { ++stops; }
+void chassis_ctrl(float v, float omega, float dt)
+{
+    ++drives;
+    last_v = v;
+    last_omega = omega;
+    last_dt = dt;
+}
+
+static void frame(int track, uint32_t stamp)
+{
+    int row;
+    assert(mt9v03x_finish_flag_1 == 0);
+    memset(mt9v03x_image_1, 0, sizeof(mt9v03x_image_1));
+    if (track != 0)
+    {
+        for (row = (track == 2 ? 50 : 0); row < MT9V03X_1_H; ++row)
+            memset(&mt9v03x_image_1[row][94], 255, 5);
+        if (track == 2)
+            for (row = 50; row <= 54; ++row)
+                memset(&mt9v03x_image_1[row][60], 255, 39);
+    }
+    mt9v03x_frame_tick_1 = stamp;
+    mt9v03x_finish_flag_1 = 1;
+    line_follow_task_poll();
+    assert(mt9v03x_finish_flag_1 == 0);
+}
+
+static void tick(unsigned int elapsed)
+{
+    ticks += elapsed;
+    line_follow_task_control_tick();
+}
+
+static void test_pipeline(void)
+{
+    ticks = UINT32_MAX - 15U;
+    line_follow_task_init();
+    tick(10);
+    assert(stops == 1 && drives == 0);
+    frame(1, ticks);
+    tick(13); /* STM wraps and dt still reflects measured time. */
+    assert(drives == 1 && last_v > 0.19f && fabsf(last_omega) < 0.1f);
+    close_to(last_dt, 0.013f);
+
+    frame(2, ticks); /* T in image: only the left branch exists. */
+    assert(junction_result.valid && junction_result.center.col == 96);
+    assert(junction_result.exit_mask == PURE_PURSUIT_EXIT_LEFT);
+    tick(10);
+    assert(drives == 2 && last_v <= 0.12f && last_omega > 0.0f);
+
+    frame(0, ticks);
+    tick(10);
+    assert(stops == 2 && drives == 2);
+    frame(1, ticks);
+    tick(10);
+    line_follow_task_poll(); /* A repeated poll is not a new clear frame. */
+    frame(1, ticks);
+    tick(10);
+    assert(stops == 4 && drives == 2);
+    frame(1, ticks);
+    tick(10);
+    assert(drives == 3);
+
+    tick(40);
+    assert(drives == 4);
+    tick(50); /* Last frame is exactly 100 ms old. */
+    assert(stops == 5 && drives == 4);
+    frame(1, ticks - 100U);
+    tick(10);
+    assert(stops == 6 && drives == 4);
+
+    camera_error = 1U;
+    line_follow_task_init();
+    tick(10);
+    assert(stops == 1 && drives == 0);
+}
+
+int main(void)
+{
+    test_pursuit();
+    test_junction();
+    test_pipeline();
+    puts("Pure Pursuit and line-follow host tests passed");
+    return 0;
+}

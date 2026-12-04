@@ -159,6 +159,7 @@ extern vuint8    mt9v03x_finish_flag_2;                                         
 extern uint8     mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];                         // 总钻风摄像头1 图像数据存储数组
 extern uint8     mt9v03x_image_2[MT9V03X_2_H][MT9V03X_2_W];                         // 总钻风摄像头2 图像数据存储数组
 extern uint32    mt9v03x_fps[2];                                                    // 总钻风摄像头实际采集帧率
+extern volatile uint32 mt9v03x_frame_tick_1; /* CPU0 STM tick for the held frame. */
 extern  int16 mt9v03x_set_confing_buffer_1[MT9V03X_DOUBLE_CONFIG_FINISH][2];
 extern  int16 mt9v03x_set_confing_buffer_2[MT9V03X_DOUBLE_CONFIG_FINISH][2];
 
@@ -170,6 +171,11 @@ extern  int16 mt9v03x_set_confing_buffer_2[MT9V03X_DOUBLE_CONFIG_FINISH][2];
 //-------------------该函数仅用于TC系列 V3.0 双摄主板 摄像头初始化----------------------
 //-------------------该函数仅用于TC系列 V3.0 双摄主板 摄像头初始化----------------------
 uint8            mt9v03x_double_init(m9v03x_double_init_type_enum init_mode);       // MT9V03X 摄像头初始化
+
+/* Call before initializing mt9v03x_1 (single-camera mode, CPU0 only).
+ * The completed DMA buffer stays stable until the consumer clears finish_flag_1.
+ * A frame arriving before that release is skipped. */
+void mt9v03x_enable_frame_hold_1(void);
 
 //-------------------------------------------------------------------------------------------------------------------
 // 函数简介     mt9v03x单独设置曝光时间

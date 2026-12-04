@@ -8,6 +8,9 @@
  */
 void chassis_init(void);
 
+/* Zero both PWM outputs and reset the speed loops; no active PID braking. */
+void chassis_stop(void);
+
 /**
  * @brief 执行一次底盘控制，将整车目标速度解算到左右轮目标速度，并调用电机控制函数
  * @param target_vel 目标速度，单位m/s
