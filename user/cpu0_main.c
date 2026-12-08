@@ -67,6 +67,7 @@ int core0_main(void)
         line_follow_task_poll();
     }
 #else
+    // uart_init(UART_2, 115200, UART2_TX_P10_5, UART2_RX_P10_6); // 初始化无线调试串口
     const uint8 tail[4] = {0x00U, 0x00U, 0x80U, 0x7FU};
     memset(mt9v03x_image_1, 0xA5, sizeof(mt9v03x_image_1));
     state = mt9v03x_double_init(mt9v03x_1); // 初始化摄像头1
@@ -95,15 +96,14 @@ int core0_main(void)
             motor_right.pid.ki * motor_right.pid.integral
         };
 
-        //uart_write_buffer(DEBUG_UART_INDEX, (const uint8 *)data, sizeof(data));
-        //uart_write_buffer(DEBUG_UART_INDEX, tail, sizeof(tail));
+        // uart_write_buffer(UART_2, (const uint8 *)data, sizeof(data));
+        // uart_write_buffer(UART_2, tail, sizeof(tail));
 
-        if(mt9v03x_finish_flag_1){
+         if(mt9v03x_finish_flag_1){
             mt9v03x_finish_flag_1 = 0;
             seekfree_assistant_camera_send(); //发送摄像头数据
         }
-        
-        system_delay_ms(10); // 延时25ms
+        system_delay_ms(10); // 延时10ms
         // 此处编写需要循环执行的代码
 
 

@@ -50,6 +50,6 @@ void chassis_ctrl(float target_vel,float target_omega, float dt){
         target_count_right *= scale;
     }
 
-    motor_ctrl(&motor_left, target_count_left, dt);
-    motor_ctrl(&motor_right, target_count_right, dt);
+    motor_ctrl(&motor_left, target_count_left, 930.0f, dt);
+    motor_ctrl(&motor_right, -target_count_right, -760.0f, dt);
 }

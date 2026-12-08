@@ -2,9 +2,9 @@
 #include "zf_device_mt9v03x_double.h"
 
 #define LINE_DETECT_MIN_WIDTH_PX  1U
-#define LINE_DETECT_MAX_WIDTH_PX  UINT16_MAX   //这里记得在实际调试的时候改
-#define GRAYSCALE_THRESHOLD 150
-#define JUNCTION_BOX_HALF_WIDTH_PX   20  // 左右各延伸 20 像素  对应col
+#define LINE_DETECT_MAX_WIDTH_PX  18   //这里记得在实际调试的时候改
+#define GRAYSCALE_THRESHOLD 180
+#define JUNCTION_BOX_HALF_WIDTH_PX   15  // 左右各延伸 15 像素  对应col
 #define JUNCTION_BOX_HALF_HEIGHT_PX  10  // 上下各延伸 10 像素  对应row
 
 line_point_t points[MT9V03X_1_H / LINE_DETECT_ROW_STEP]; // 记录每行的白线中心点

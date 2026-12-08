@@ -8,7 +8,7 @@
  */
 void chassis_init(void);
 
-/* Zero both PWM outputs and reset the speed loops; no active PID braking. */
+/** @brief 将两路 PWM 置零并重置速度环。 */
 void chassis_stop(void);
 
 /**

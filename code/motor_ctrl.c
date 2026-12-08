@@ -9,16 +9,19 @@ motor_ctrl_t motor_left;
 motor_ctrl_t motor_right;
 
 
-void motor_ctrl_init(void){
+void motor_ctrl_init(void){            //阻力较大电机以i项驱动为主 p太大速度曲线尖刺太大
     drv_motor_init(&motor_left.info,MOTOR_LEFT_PWM,MOTOR_LEFT_DIR,LEFT,MOTOR_LEFT_ENCODER_TIM,
         MOTOR_LEFT_ENCODER_CH1,MOTOR_LEFT_ENCODER_CH2);
-    lib_pid_init(&motor_left.pid, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
+    lib_pid_init(&motor_left.pid, 3.0f, 4.0f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
+                                        -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
     drv_motor_init(&motor_right.info,MOTOR_RIGHT_PWM,MOTOR_RIGHT_DIR,RIGHT,MOTOR_RIGHT_ENCODER_TIM,
         MOTOR_RIGHT_ENCODER_CH1,MOTOR_RIGHT_ENCODER_CH2);
-    lib_pid_init(&motor_right.pid, 2.6f, 3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
+    lib_pid_init(&motor_right.pid, 3.0f, 3.5f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
+                                        -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
 }
 
-void motor_ctrl(motor_ctrl_t* motor, float target_speed, float dt){
+void motor_ctrl(motor_ctrl_t *motor, float target_speed, float ff_g, float dt)
+{
     float speed;
     float pwm;
 
@@ -36,7 +39,8 @@ void motor_ctrl(motor_ctrl_t* motor, float target_speed, float dt){
     }
     motor->info.speed = (int16_t)speed;
 
-    pwm = lib_pid_ff_calc(&motor->pid, (float)target_speed, (float)motor->info.speed,0.0f,0.0f, dt);
+    pwm = lib_pid_ff_calc(&motor->pid, target_speed, (float)motor->info.speed,
+        ff_g, 0.0f, dt);
     if (!isfinite(pwm)) {
         lib_pid_reset(&motor->pid);
         drv_motor_set_duty(&motor->info, 0U);

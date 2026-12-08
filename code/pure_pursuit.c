@@ -38,7 +38,7 @@ static uint8_t junction_exits(const pure_pursuit_junction_t *junction)
     return mask;
 }
 
-/* Intersect a segment from inside the lookahead circle to its outside. */
+/* 求从前视圆内到圆外的路径线段与圆的交点。 */
 static ipm_ground_point_t circle_crossing(ipm_ground_point_t a,
     ipm_ground_point_t b, float radius_sq)
 {
@@ -50,7 +50,7 @@ static ipm_ground_point_t circle_crossing(ipm_ground_point_t a,
     if (aa > 0.0f)
     {
         float root = sqrtf(ab * ab + aa * gap);
-        /* Equivalent forms avoid subtracting nearly equal numbers. */
+        /* 按 ab 的符号选用等价公式，避免两个接近的数相减导致精度损失。 */
         float t = ab > 0.0f ? gap / (root + ab) : (root - ab) / aa;
         t = fminf(1.0f, fmaxf(0.0f, t));
         b.x = a.x + t * dx;
@@ -59,7 +59,7 @@ static ipm_ground_point_t circle_crossing(ipm_ground_point_t a,
     return b;
 }
 
-/* Use the last visible point if the path stops short of the lookahead circle. */
+/* 路径未到达前视圆时，以最后一个有效路径点为目标。 */
 static int find_target(const ipm_ground_point_t *path, size_t count,
     const ipm_ground_point_t *exit, float radius_sq, ipm_ground_point_t *out)
 {
@@ -139,7 +139,7 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
     }
     if (exit == NULL && state->locked_exit != 0U)
     {
-        /* Absence alone is not enough: require fresh, trackable frames. */
+        /* 连续收到足够多帧未检测到路口且可循迹的新图像后，才解除出口锁定。 */
         if (++state->clear_frames < config->junction_clear_frames)
             return PURE_PURSUIT_STOP;
         state->locked_exit = 0U;
@@ -148,7 +148,7 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
 
     target_dist_sq = distance_sq(target);
 
-    /* IPM uses x forward and y left: kappa = 2*y / (x*x + y*y). */
+    /* IPM 坐标系中，x 向前为正，y 向左为正，曲率 kappa = 2*y / (x*x + y*y)。 */
     curvature = 2.0f * target.y / target_dist_sq;
     speed = exit != NULL ? config->junction_speed_mps : config->cruise_speed_mps;
     if (target_dist_sq < radius_sq) speed *= sqrtf(target_dist_sq / radius_sq);

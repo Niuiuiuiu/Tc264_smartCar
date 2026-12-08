@@ -35,13 +35,14 @@
 
 #include "isr_config.h"
 #include "isr.h"
+#include "chassis.h"
+#include "line_follow_task.h"
 
 // 对于TC系列默认是不支持中断嵌套的，希望支持中断嵌套需要在中断内使用 interrupt_global_enable(0); 来开启中断嵌套
 // 简单点说实际上进入中断后TC系列的硬件自动调用了 interrupt_global_disable(); 来拒绝响应任何的中断，因此需要我们自己手动调用 interrupt_global_enable(0); 来开启中断的响应。
 
 #include "drv_motor.h"
 #include "motor_ctrl.h"
-#include "line_follow_task.h"
 extern motor_ctrl_t motor_left;
 extern motor_ctrl_t motor_right;
 
@@ -55,12 +56,13 @@ IFX_INTERRUPT(cc60_pit_ch0_isr, 0, CCU6_0_CH0_ISR_PRIORITY)
 #if LINE_FOLLOW_ENABLE
     line_follow_task_control_tick();
 #else
-
-    //motor_ctrl(&motor_left, 300.0f, 0.01f);   // 左电机速度环控制
-    //motor_ctrl(&motor_right, -300.0f, 0.01f);  // 右电机速度环控制
+    //motor_ctrl(&motor_left, 200.0f, 0.0f, 0.01f);   // 左电机速度环控制
+    //drv_motor_set_duty(&motor_left.info, 631U);
+    //drv_motor_get_encoder(&motor_left.info);
+    //motor_ctrl(&motor_right, -200.0f, 0.0f, 0.01f);  // 右电机速度环控制
+    //chassis_ctrl(0.45f, 0.0f, 0.01f);
     //printf("left encode: %d, right encode: %d\n", motor_left.info.encode, motor_right.info.encode);
 #endif
-
 }
 
 
@@ -101,7 +103,14 @@ IFX_INTERRUPT(exti_ch0_ch4_isr, 0, EXTI_CH0_CH4_INT_PRIO)
     if(exti_flag_get(ERU_CH4_REQ8_P33_7))           // 通道4中断
     {
         exti_flag_clear(ERU_CH4_REQ8_P33_7);
+#if LINE_FOLLOW_ENABLE
+        /* 清除旧标志，本次回调置位才代表有新帧。 */
+        mt9v03x_finish_flag_1 = 0U;
+#endif
         camera_vsync_handler_1();                   // 摄像头1 触发采集统一回调函数
+#if LINE_FOLLOW_ENABLE
+        line_follow_task_camera_edge(mt9v03x_finish_flag_1);
+#endif
     }
 
     if(exti_flag_get(ERU_CH0_REQ0_P15_4))           // 通道0中断
