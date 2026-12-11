@@ -45,7 +45,7 @@
 #include "motor_ctrl.h"
 extern motor_ctrl_t motor_left;
 extern motor_ctrl_t motor_right;
-
+volatile uint32_t sample_index = 0U;
 
 // **************************** PIT中断函数 ****************************
 IFX_INTERRUPT(cc60_pit_ch0_isr, 0, CCU6_0_CH0_ISR_PRIORITY)
@@ -56,11 +56,19 @@ IFX_INTERRUPT(cc60_pit_ch0_isr, 0, CCU6_0_CH0_ISR_PRIORITY)
 #if LINE_FOLLOW_ENABLE
     line_follow_task_control_tick();
 #else
-    //motor_ctrl(&motor_left, 200.0f, 0.0f, 0.01f);   // 左电机速度环控制
-    //drv_motor_set_duty(&motor_left.info, 631U);
-    //drv_motor_get_encoder(&motor_left.info);
-    //motor_ctrl(&motor_right, -200.0f, 0.0f, 0.01f);  // 右电机速度环控制
-    //chassis_ctrl(0.45f, 0.0f, 0.01f);
+    static uint16_t pwm_counter = 1000U;
+    if(sample_index != 0U && sample_index % 100 == 0 && pwm_counter >500U){
+        pwm_counter -=100U;
+    }
+    motor_ctrl(&motor_left, 133.0f, 750.0f, 0.01f);   // 左电机速度环控制
+    // drv_motor_get_encoder(&motor_left.info);
+    // drv_motor_get_encoder(&motor_right.info);
+    // drv_motor_set_duty(&motor_left.info, pwm_counter);
+    // drv_motor_set_duty(&motor_right.info, pwm_counter);
+    motor_ctrl(&motor_right, -133.0f, -550.0f, 0.01f);  // 右电机速度环控制
+    ++sample_index;
+    
+    // chassis_ctrl(0.45f, 0.0f, 0.01f);
     //printf("left encode: %d, right encode: %d\n", motor_left.info.encode, motor_right.info.encode);
 #endif
 }

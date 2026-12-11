@@ -7,6 +7,7 @@
 typedef struct{
     motor_info info;
     lib_pid_t pid;
+    float target_speed;
 } motor_ctrl_t;
 
 /**
