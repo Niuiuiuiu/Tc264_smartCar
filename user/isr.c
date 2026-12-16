@@ -60,12 +60,12 @@ IFX_INTERRUPT(cc60_pit_ch0_isr, 0, CCU6_0_CH0_ISR_PRIORITY)
     if(sample_index != 0U && sample_index % 100 == 0 && pwm_counter >500U){
         pwm_counter -=100U;
     }
-    motor_ctrl(&motor_left, 133.0f, 750.0f, 0.01f);   // 左电机速度环控制
+    // motor_ctrl(&motor_left, 133.0f, 0.01f);   // 左电机速度环控制
     // drv_motor_get_encoder(&motor_left.info);
     // drv_motor_get_encoder(&motor_right.info);
     // drv_motor_set_duty(&motor_left.info, pwm_counter);
     // drv_motor_set_duty(&motor_right.info, pwm_counter);
-    motor_ctrl(&motor_right, -133.0f, -550.0f, 0.01f);  // 右电机速度环控制
+    // motor_ctrl(&motor_right, -133.0f, 0.01f);  // 右电机速度环控制
     ++sample_index;
     
     // chassis_ctrl(0.45f, 0.0f, 0.01f);

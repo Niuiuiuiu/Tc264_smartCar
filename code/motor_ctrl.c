@@ -1,9 +1,16 @@
 #include "motor_ctrl.h"
 #include "drv_motor.h"
 #include "lib_pid.h"
+#include "lib_math.h"
 #include "car_cfg.h"
 #include <math.h>
 #include <stdlib.h>
+
+#define FFRUN_LEFT 650 //转起来后保留的基础pwm（不存方向）
+#define FFRUN_RIGHT 550
+#define FF_START_LEFT 1300 //静止时的前馈总量（不存方向）
+#define FF_START_RIGHT 1070
+#define V_FADE 60 //额外补偿完全去掉时的轮速
 
 motor_ctrl_t motor_left;
 motor_ctrl_t motor_right;
@@ -15,13 +22,28 @@ void motor_ctrl_init(void){            //阻力较大电机以i项驱动为主 p太大速度曲线
         MOTOR_LEFT_ENCODER_CH1,MOTOR_LEFT_ENCODER_CH2);
     lib_pid_init(&motor_left.pid, 1.2f, 2.0f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
                                         -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
+    motor_left.ff_run = FFRUN_LEFT;
+    motor_left.ff_start = FF_START_LEFT;
     drv_motor_init(&motor_right.info,MOTOR_RIGHT_PWM,MOTOR_RIGHT_DIR,RIGHT,MOTOR_RIGHT_ENCODER_TIM,
         MOTOR_RIGHT_ENCODER_CH1,MOTOR_RIGHT_ENCODER_CH2);
     lib_pid_init(&motor_right.pid, 0.9f, 2.3f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
                                         -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
+    motor_right.ff_run = FFRUN_RIGHT;
+    motor_right.ff_start = FF_START_RIGHT;
 }
 
-void motor_ctrl(motor_ctrl_t *motor, float target_speed, float ff_g, float dt)
+/** 动态前馈计算函数 */
+static float motor_calc_speed_feedforward(motor_ctrl_t *motor){
+    if(motor->target_speed == 0.0f){return 0.0f;}
+    float ff_run = motor->ff_run;
+    float ff_start = motor->ff_start;
+    float speed_ratio = fabsf(motor->info.speed) / V_FADE;
+    float abs_feedforward = ff_run + (ff_start - ff_run) * lib_clamp(1.0f - speed_ratio, 0.0f, 1.0f);
+    return motor->target_speed > 0.0f ? abs_feedforward : -abs_feedforward;
+
+}
+
+void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
 {
     float speed;
     float pwm;
@@ -41,6 +63,7 @@ void motor_ctrl(motor_ctrl_t *motor, float target_speed, float ff_g, float dt)
     motor->info.speed = (int16_t)speed;
 
     motor->target_speed = target_speed;
+    const float ff_g = motor_calc_speed_feedforward(motor);
     pwm = lib_pid_ff_calc(&motor->pid, target_speed, (float)motor->info.speed,
         ff_g, 0.0f, dt);
     if (!isfinite(pwm)) {
