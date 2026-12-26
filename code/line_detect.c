@@ -3,6 +3,7 @@
 
 #define LINE_DETECT_MIN_WIDTH_PX  1U
 #define LINE_DETECT_MAX_WIDTH_PX  18
+#define LINE_DETECT_NEAR_WIDTH_PX 22
 #define GRAYSCALE_THRESHOLD 180
 #define JUNCTION_BOX_HALF_WIDTH_PX   15  // 左右各延伸 15 像素  对应col
 #define JUNCTION_BOX_HALF_HEIGHT_PX  10  // 上下各延伸 10 像素  对应row
@@ -12,6 +13,8 @@ junction_result_t junction_result; //记录路口信息
 
 #include <stdlib.h>  // abs
 
+/* 当前 IPM 下，第 79 行约在车前 14 cm。远处孤线不能作为新入口。 */
+#define LINE_SEED_MIN_ROW (MT9V03X_1_H - 1 - 8 * LINE_DETECT_ROW_STEP)
 #define LINE_SEARCH_RADIUS_PX 15
 #define LINE_MAX_MISSING_ROWS 2
 #define LINE_PREDICT_MAX_SHIFT_PX 12
@@ -63,10 +66,16 @@ static int next_span(gray_image_t image, int side, int along, span_t prev,
     return best <= LINE_SEARCH_RADIUS_PX;
 }
 
+/* 同一条胶带在近处占用更多像素。入口、分叉和出口跟踪使用同一宽度。 */
+static int max_width(int row)
+{
+    return row >= MT9V03X_1_H / 2 ? LINE_DETECT_NEAR_WIDTH_PX : LINE_DETECT_MAX_WIDTH_PX;
+}
+
 /* 近端斜线的水平截面较宽。允许上下连续且不超过两倍正常宽度的近端白带，突变交给出口检测。 */
 static int near_band(int row, span_t s)
 {
-    return row >= MT9V03X_1_H / 2 && span_width(s) <= LINE_DETECT_MAX_WIDTH_PX * 2;
+    return row >= MT9V03X_1_H / 2 && span_width(s) <= max_width(row) * 2;
 }
 
 static int continues_up(gray_image_t image, int row, span_t s)
@@ -81,10 +90,11 @@ static int continues_up(gray_image_t image, int row, span_t s)
 
 static junction_result_t inspect_turn(gray_image_t image, line_point_t center);
 
-/* 仅第一次允许全行寻找入口。历史参考只影响近端相近候选的排序。 */
+/* 只从近场起跟。优先沿用上一帧入口，避免旁边的直线靠近画面中央时抢线。 */
 static int seed_line(gray_image_t image, span_t *seed, int hint)
 {
-    for (int y = MT9V03X_1_H - 1; y >= 0; y -= LINE_DETECT_ROW_STEP)
+    int reference = hint >= 0 && hint < MT9V03X_1_W ? hint : MT9V03X_1_W / 2;
+    for (int y = MT9V03X_1_H - 1; y >= LINE_SEED_MIN_ROW; y -= LINE_DETECT_ROW_STEP)
     {
         int best = 4 * MT9V03X_1_W;
         for (int x = 0; x < MT9V03X_1_W; )
@@ -93,20 +103,19 @@ static int seed_line(gray_image_t image, span_t *seed, int hint)
             span_t s = {x, x};
             while (++x < MT9V03X_1_W && image[y][x] > GRAYSCALE_THRESHOLD) ++s.hi;
             if (span_width(s) < (int)LINE_DETECT_MIN_WIDTH_PX) continue;
-            if (span_width(s) > LINE_DETECT_MAX_WIDTH_PX && !near_band(y, s))
+            if (span_width(s) > max_width(y) && !near_band(y, s))
             {
-                if (y < MT9V03X_1_H / 2) { ++wide_rejects; continue; }
-                int entry = limit(MT9V03X_1_W / 2, s.lo, s.hi);
+                int entry = limit(reference, s.lo, s.hi);
                 line_point_t center = {(uint16_t)entry, (uint16_t)y};
                 /* 看不到入口时，孤立的双向横带无法确定来向，不凭空生成岔口。 */
                 uint8_t mask = inspect_turn(image, center).exit_mask;
                 if (!(mask & 5U) || mask == 5U) { ++wide_rejects; continue; }
-                s.lo = s.hi = entry;
+                /* 斜线边缘相邻两行可能相差数列，保留入口附近的连通截面。 */
+                if (s.lo < entry - LINE_SEARCH_RADIUS_PX) s.lo = entry - LINE_SEARCH_RADIUS_PX;
+                if (s.hi > entry + LINE_SEARCH_RADIUS_PX) s.hi = entry + LINE_SEARCH_RADIUS_PX;
             }
             else if (!continues_up(image, y, s)) continue;
-            int score = 2 * abs(midpoint(s) - MT9V03X_1_W / 2);
-            if (hint >= 0 && hint < MT9V03X_1_W && y >= MT9V03X_1_H - 1 - 2 * LINE_DETECT_ROW_STEP)
-                score += limit(abs(midpoint(s) - hint), 0, 2 * LINE_SEARCH_RADIUS_PX);
+            int score = 2 * abs(midpoint(s) - reference) + abs(midpoint(s) - MT9V03X_1_W / 2);
             if (score < best) { best = score; *seed = s; }
         }
         if (best < 4 * MT9V03X_1_W) return y;
@@ -128,7 +137,7 @@ static int probe_exit(gray_image_t image, line_point_t center, int direction, li
         along += side ? direction : -1;
         if (!next_span(image, side, along, s, origin, &s)) return 0;
         if (s.hi < origin - drift || s.lo > origin + drift) return 0;
-        int wide = span_width(s) > LINE_DETECT_MAX_WIDTH_PX;
+        int wide = span_width(s) > max_width(side ? origin : along);
         if (s.lo < origin - drift) s.lo = origin - drift;
         if (s.hi > origin + drift) s.hi = origin + drift;
         if (i < steps) continue;
@@ -145,7 +154,9 @@ static int probe_exit(gray_image_t image, line_point_t center, int direction, li
     size_t n = line_trace_exit(image, *exit, direction, check, sizeof(check) / sizeof(check[0]));
     if (!n) return 0;
     line_point_t end = check[n - 1U];
-    if (side && end.row > origin + JUNCTION_BOX_HALF_HEIGHT_PX) return 0;
+    /* 近处宽斜线的来向也可能穿过侧边，不能沿它回头追向图像底部。 */
+    int backtrack = center.row >= MT9V03X_1_H / 2 ? LINE_DETECT_ROW_STEP : JUNCTION_BOX_HALF_HEIGHT_PX;
+    if (side && end.row > origin + backtrack) return 0;
     return abs((side ? end.col : end.row) - along) >= EXIT_VERIFY_PX;
 }
 
@@ -190,7 +201,7 @@ size_t line_detect_with_hint(gray_image_t image, line_point_t *out, size_t capac
         int widened = span_width(next) >= 2 * span_width(span);
         span = next;
         /* 在宽度过滤之前检查路口，单侧弯道走同一个出口追踪器。 */
-        if (widened || span_width(span) > LINE_DETECT_MAX_WIDTH_PX)
+        if (widened || span_width(span) > max_width(y))
         {
             int cx = limit(predict, span.lo, span.hi);
             if (abs(cx - x) > LINE_SEARCH_RADIUS_PX) break;
@@ -222,7 +233,7 @@ size_t line_detect_with_hint(gray_image_t image, line_point_t *out, size_t capac
                 continue;
             }
         }
-        if (span_width(span) > LINE_DETECT_MAX_WIDTH_PX && (widened || !near_band(y, span)))
+        if (span_width(span) > max_width(y) && (widened || !near_band(y, span)))
         {
             if (gap >= (LINE_MAX_MISSING_ROWS + 1) * LINE_DETECT_ROW_STEP) break;
             continue;
@@ -289,7 +300,7 @@ size_t line_trace_exit(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],
             --lo;
         while (hi + 1 < width && trace_white(image, sideways, along, hi + 1))
             ++hi;
-        if (hi - lo + 1 > (int)LINE_DETECT_MAX_WIDTH_PX)
+        if (hi - lo + 1 > max_width(sideways ? across : along))
         {
             /* 近处的交叉白带可能超出检测框。保持出口方向，不能用整条横带的中点。 */
             if (used == 0U && pending == 0 &&

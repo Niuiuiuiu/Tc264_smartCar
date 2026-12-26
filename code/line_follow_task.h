@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/** 0 为串口图传，1 为单摄循迹。 */
+/** 0 为串口调试（定时中断仍驱动两轮），1 为单摄循迹。 */
 #ifndef LINE_FOLLOW_ENABLE
 #define LINE_FOLLOW_ENABLE 1
 #endif
@@ -23,7 +23,8 @@ typedef enum {
     STOP_CONTROL_TIMEOUT = 7,
     STOP_FINISH = 8,
     STOP_INVALID_PARAM = 9,
-    STOP_CAMERA_NOT_READY = 10
+    STOP_CAMERA_NOT_READY = 10,
+    STOP_LINE_CONFIRM = 11  // 等待下一张近端位置连续的图像
 } line_follow_stop_reason_t;
 
 typedef struct {

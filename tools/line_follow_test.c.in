@@ -1,0 +1,334 @@
+/* See test_line_follow.ps1. Synthetic 188x120 images, 50 Hz camera, 100 Hz control.
+ * No hardware, motor dynamics or encoder feedback. The .in suffix keeps this out of ADS. */
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "line_follow_task.h"
+#include "pure_pursuit.h"
+#include "chassis.h"
+#include "motor_ctrl.h"
+
+uint32_t MODULE_STM0;
+uint8_t mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];
+motor_ctrl_t motor_left, motor_right;
+static float speed, omega;
+
+void chassis_init(void) {}
+void chassis_stop(void) { speed = omega = 0.0f; }
+void chassis_ctrl(float v, float w, float dt)
+{
+    assert(dt > 0.0f && v > 0.0f && v <= 0.42001f);
+    assert(fabsf(w) <= 2.00001f && fabsf(v * w) <= 0.50001f);
+    assert(v <= (speed > 0.0f ? speed + 1.2f * dt : 0.20f) + 1e-5f);
+    speed = v;
+    omega = w;
+}
+
+static void clear_image(void) { memset(mt9v03x_image_1, 0, sizeof mt9v03x_image_1); }
+
+static void stripe(int left, int top, int right, int bottom)
+{
+    for (int y = top; y <= bottom; ++y)
+        for (int x = left; x <= right; ++x)
+            mt9v03x_image_1[y][x] = 255;
+}
+
+static line_follow_diagnostics_t tick(int fresh)
+{
+    MODULE_STM0 += 10;
+    if (fresh)
+    {
+        line_follow_task_camera_edge(0);
+        line_follow_task_camera_edge(1);
+        line_follow_task_poll();
+    }
+    line_follow_task_control_tick();
+    line_follow_diagnostics_t d;
+    line_follow_get_diagnostics(&d);
+    assert((d.status == PURE_PURSUIT_STOP) == (speed == 0.0f));
+    if (!d.status) assert(omega == 0.0f);
+    return d;
+}
+
+static line_follow_diagnostics_t frame(void)
+{
+    tick(0);
+    return tick(1);
+}
+
+static void test_recovery(void)
+{
+    clear_image();
+    line_follow_task_init();
+    stripe(97, 0, 101, 119);
+    assert(frame().reason == STOP_LINE_CONFIRM);
+    assert(frame().status == PURE_PURSUIT_TRACK && speed == 0.20f);
+    for (int i = 0; i < 12; ++i) frame();
+    assert(fabsf(speed - 0.42f) < 1e-5f);
+
+    /* Approximate the sparse targets in track_152706/frames.csv 416..418.
+     * These are constructed features, not a replay of the missing AVI. */
+    clear_image();
+    stripe(46, 14, 46, 19);
+    stripe(37, 14, 56, 14);
+    assert(frame().reason == STOP_NO_LINE);
+    clear_image();
+    assert(!frame().status);
+    stripe(0, 39, 0, 44);
+    assert(!frame().status);
+    clear_image();
+    stripe(92, 0, 96, 40);
+    assert(!frame().status);
+    stripe(92, 41, 96, 119);
+    assert(!frame().status);
+    assert(frame().status && speed == 0.20f);
+    for (int i = 0; i < 9; ++i) assert(tick(0).status);
+    assert(tick(0).reason == STOP_CAMERA_TIMEOUT);
+    assert(!frame().status);
+    assert(frame().status && speed == 0.20f);
+}
+
+static void test_parallel_lines(void)
+{
+    clear_image();
+    line_follow_task_init();
+    stripe(38, 0, 42, 119);
+    frame();
+    assert(frame().status && omega > 0.0f);
+    stripe(92, 0, 96, 119);
+    assert(frame().status && points[0].col == 40);
+    clear_image();
+    stripe(92, 0, 96, 119);
+    assert(frame().reason == STOP_NO_TARGET);
+    stripe(38, 0, 42, 119);
+    assert(!frame().status);
+    assert(frame().status && points[0].col == 40);
+    clear_image();
+    assert(!frame().status);
+    stripe(38, 0, 42, 119);
+    stripe(92, 0, 96, 119);
+    assert(!frame().status);
+    assert(frame().status && points[0].col == 40);
+}
+
+static void test_near_band(void)
+{
+    clear_image();
+    line_follow_task_init();
+    stripe(75, 114, 113, 119);
+    for (int i = 0; i < 4; ++i) assert(!frame().status);
+
+    /* Thick diagonal tape. The connected pixels run to the right, not back
+     * down the left side of the preceding band. */
+    clear_image();
+    for (int y = 119; y >= 50; --y)
+    {
+        int left = 43 + 2 * (119 - y);
+        stripe(left, y, left + 38 < 188 ? left + 38 : 187, y);
+    }
+    frame();
+    assert(frame().status && omega < 0.0f);
+}
+
+static void test_junction(void)
+{
+    clear_image();
+    line_follow_task_init();
+    stripe(97, 0, 101, 119);
+    frame();
+    frame();
+    stripe(0, 77, 187, 82);
+    assert(frame().locked_exit == 0);
+    assert(frame().locked_exit == PURE_PURSUIT_EXIT_STRAIGHT);
+    for (int i = 0; i < 10; ++i) assert(frame().status == PURE_PURSUIT_JUNCTION);
+    assert(fabsf(speed - 0.30f) < 1e-5f);
+    clear_image();
+    stripe(97, 0, 101, 119);
+    assert(frame().locked_exit);
+    assert(frame().locked_exit);
+    assert(!frame().locked_exit);
+}
+
+static void test_steering(void)
+{
+    const pure_pursuit_config_t cfg = {
+        .lookahead_m = 0.30f, .near_lookahead_m = 0.18f, .cruise_speed_mps = 0.42f,
+        .junction_speed_mps = 0.30f, .max_omega_radps = 2.0f,
+        .junction_clear_frames = 3, .max_lateral_accel_mps2 = 0.50f
+    };
+    pure_pursuit_command_t cmd;
+    pure_pursuit_state_t state = {0};
+    ipm_ground_point_t distant;
+    assert(ipm_uv_to_ground(46, 19, &distant) == IPM_OK);
+    assert(pure_pursuit_update(&state, &cfg, &distant, 1, NULL, &cmd) == PURE_PURSUIT_STOP);
+    assert(cmd.target_vel == 0.0f && cmd.target_omega == 0.0f);
+
+    for (int side = -1; side <= 1; side += 2)
+    {
+        /* Near and far segments turn in opposite directions. */
+        ipm_ground_point_t zig[] = {{0.07f, 0}, {0.16f, side * 0.09f}, {0.30f, -side * 0.06f}};
+        assert(pure_pursuit_update(&state, &cfg, zig, 3, NULL, &cmd) == PURE_PURSUIT_TRACK);
+        assert(side * cmd.target_omega > 0.0f && cmd.target_vel < 0.35f);
+
+        /* A bend beyond the near circle should still cause steering and braking. */
+        ipm_ground_point_t turn[] = {{0.07f, 0}, {0.21f, 0}, {0.21f, side * 0.25f}};
+        assert(pure_pursuit_update(&state, &cfg, turn, 3, NULL, &cmd) == PURE_PURSUIT_TRACK);
+        assert(side * cmd.target_omega > 0.0f && cmd.target_vel < 0.35f);
+        float approach_curvature = cmd.target_omega / cmd.target_vel;
+        turn[1].x = turn[2].x = 0.17f;
+        assert(pure_pursuit_update(&state, &cfg, turn, 3, NULL, &cmd) == PURE_PURSUIT_TRACK);
+        assert(side * (cmd.target_omega / cmd.target_vel - approach_curvature) > 0.0f);
+
+        clear_image();
+        line_follow_task_init();
+        stripe(97, 70, 101, 119);
+        stripe(side > 0 ? 0 : 97, 68, side > 0 ? 101 : 187, 72);
+        for (int i = 0; i < 12; ++i) frame();
+        assert(side * omega > 0.0f && speed < 0.35f);
+    }
+}
+
+/* Simple closed loop, using the project's own IPM. All lengths in metres.
+ * Render white tape on a 2 mm grid. The parallel lane is a distractor. */
+typedef ipm_ground_point_t point_t;
+static const point_t corner[] = {{-0.5f,0}, {.55f,0}, {.55f,1.55f}};
+static const point_t zigzag[] = {
+    {-.5f,0}, {.55f,0}, {.79f,.24f}, {1.03f,0}, {1.27f,.24f}, {1.51f,0}, {1.75f,.24f}, {2.7f,.24f}
+};
+static const point_t stairs[] = {
+    {-.5f,0}, {.55f,0}, {.55f,.24f}, {.79f,.24f}, {.79f,.48f}, {1.03f,.48f}, {1.03f,1.9f}
+};
+static const point_t short_zigzag[] = {
+    {-.5f,0}, {.55f,0}, {.75f,-.19f}, {.95f,.01f}, {1.15f,-.19f}, {1.35f,.01f}, {2.6f,.01f}
+};
+static const point_t square[] = {
+    {-.5f,0}, {.97f,0}, {.97f,.42f}, {.55f,.42f}, {.55f,-.75f}
+};
+typedef struct {
+    const char *name;
+    const point_t *path;
+    size_t count;
+    float parallel_y;
+    point_t goal;
+} course_t;
+#define COURSE(path, lane, x, y) {#path, path, sizeof(path)/sizeof(point_t), lane, {x, y}}
+static const course_t courses[] = {
+    COURSE(corner, 0, .55f, .94f), COURSE(zigzag, -.34f, 2.21f, .24f),
+    COURSE(stairs, 0, 1.03f, 1.10f), COURSE(short_zigzag, -.44f, 1.8f, .01f),
+    COURSE(square, 0, .55f, -.30f)
+};
+
+enum { GRID = 3200, SCALE = 500 };
+static uint8_t tape[GRID][GRID];
+static point_t ground[MT9V03X_1_H][MT9V03X_1_W];
+
+static void draw_segment(point_t a, point_t b, int radius)
+{
+    int steps = (int)(2 * SCALE * hypotf(b.x - a.x, b.y - a.y));
+    for (int i = 0; i <= steps; ++i)
+    {
+        int x = (int)roundf((a.x + (b.x - a.x) * i / steps) * SCALE) + GRID / 2;
+        int y = (int)roundf((a.y + (b.y - a.y) * i / steps) * SCALE) + GRID / 2;
+        assert(x >= radius && y >= radius && x + radius < GRID && y + radius < GRID);
+        for (int j = -radius; j <= radius; ++j)
+            for (int k = -radius; k <= radius; ++k)
+                if (j*j + k*k <= radius*radius) tape[x+j][y+k] = 230;
+    }
+}
+
+static void render(float x, float y, float angle, int side)
+{
+    float c = cosf(angle) * SCALE, s = sinf(angle) * SCALE;
+    for (int r = 0; r < MT9V03X_1_H; ++r)
+        for (int u = 0; u < MT9V03X_1_W; ++u)
+        {
+            point_t p = ground[r][u];
+            int i = (int)(GRID/2 + (x*SCALE + c*p.x - s*p.y) + 0.5f);
+            int j = (int)(GRID/2 + side*(y*SCALE + s*p.x + c*p.y) + 0.5f);
+            mt9v03x_image_1[r][u] = (unsigned)i < GRID && (unsigned)j < GRID ? tape[i][j] : 0;
+        }
+}
+
+/* Distance to the intended centreline, excluding the parallel lane. */
+static float cross_track_error(const course_t *course, float x, float y)
+{
+    float closest = INFINITY;
+    for (size_t i = 1; i < course->count; ++i)
+    {
+        point_t a = course->path[i - 1], b = course->path[i];
+        float dx = b.x - a.x, dy = b.y - a.y;
+        float t = ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy);
+        t = fminf(1.0f, fmaxf(0.0f, t));
+        closest = fminf(closest, hypotf(x - a.x - dx * t, y - a.y - dy * t));
+    }
+    return closest;
+}
+
+static int drive(const course_t *course, int side, float gain, float lag, float *peak)
+{
+    line_follow_task_init();
+    float x = 0, y = 0, angle = 0, v = 0, w = 0;
+    const float dt = 0.02f;
+    int stops = 0;
+    for (int i = 0; i < 800; ++i)
+    {
+        render(x, y, angle, side);
+        if (!frame().status && i > 0) ++stops;
+        x += dt * v * cosf(angle + w * dt / 2);
+        y += dt * v * sinf(angle + w * dt / 2);
+        angle += dt * w;
+        *peak = fmaxf(*peak, cross_track_error(course, x, side * y));
+        v += (speed - v) * dt / lag;
+        w += (gain * omega - w) * dt / lag;
+        if (hypotf(x - course->goal.x, y * side - course->goal.y) < 0.08f)
+            return stops;
+    }
+    return -1;
+}
+
+static void test_courses(void)
+{
+    for (int r = 0; r < MT9V03X_1_H; ++r)
+        for (int c = 0; c < MT9V03X_1_W; ++c)
+            assert(ipm_uv_to_ground(c, r, &ground[r][c]) == IPM_OK);
+    for (size_t i = 0; i < sizeof(courses) / sizeof(courses[0]); ++i)
+    {
+        const course_t *course = &courses[i];
+        int total = 0, interrupted = 0;
+        float peak = 0;
+        for (int radius = 5; radius <= 8; ++radius)
+        {
+            memset(tape, 0, sizeof tape);
+            for (size_t j = 1; j < course->count; ++j)
+                draw_segment(course->path[j-1], course->path[j], radius);
+            if (course->parallel_y)
+                draw_segment((point_t){-.1f, course->parallel_y}, (point_t){2.7f, course->parallel_y}, radius);
+            for (int side = -1; side <= 1; side += 2)
+                for (int k = 0; k < 3; ++k)
+                {
+                    int stops = drive(course, side, 1.0f - .15f*k, .04f + .04f*k, &peak);
+                    if (stops < 0)
+                        fprintf(stderr, "Did not reach goal: %s width=%d mm side=%d k=%d\n",
+                                course->name, radius * 4, side, k);
+                    assert(stops >= 0);
+                    interrupted += stops > 0;
+                    ++total;
+                }
+        }
+        printf("%s: %d reached goal, %d with stops after startup, max offset %.2f cm\n",
+               course->name, total, interrupted, peak * 100);
+    }
+}
+
+int main(void)
+{
+    test_recovery();
+    test_parallel_lines();
+    test_near_band();
+    test_junction();
+    test_steering();
+    puts("PASS: sparse targets, recovery, timeout, parallel lines, junctions and turns");
+    test_courses();
+    return 0;
+}

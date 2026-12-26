@@ -2,6 +2,8 @@
 #include <math.h>
 
 #define PP_MIN_DISTANCE_SQ (1e-6f)
+#define PP_NEAR_BLEND_START_M 0.02f
+#define PP_NEAR_BLEND_END_M   0.06f
 
 static float distance_sq(ipm_ground_point_t point)
 {
@@ -23,7 +25,11 @@ static int valid_config(const pure_pursuit_config_t *config)
         isfinite(config->junction_speed_mps) && config->junction_speed_mps > 0.0f &&
         config->junction_speed_mps <= config->cruise_speed_mps &&
         isfinite(config->max_omega_radps) && config->max_omega_radps > 0.0f &&
-        config->junction_clear_frames > 0U;
+        config->junction_clear_frames > 0U &&
+        (config->near_lookahead_m == 0.0f ||
+         (config->near_lookahead_m > 0.0f && config->near_lookahead_m < config->lookahead_m &&
+          config->near_lookahead_m * config->near_lookahead_m >= PP_MIN_DISTANCE_SQ)) &&
+        isfinite(config->max_lateral_accel_mps2) && config->max_lateral_accel_mps2 >= 0.0f;
 }
 
 static uint8_t junction_exits(const pure_pursuit_junction_t *junction)
@@ -87,6 +93,8 @@ static int find_target(const ipm_ground_point_t *path, size_t count,
         float dist = distance_sq(point);
         if (dist >= radius_sq)
         {
+            /* 圆外首点没有连续的入口段，不能据此给出巡航速度。 */
+            if (!found && dist > radius_sq) return 0;
             *out = found ? circle_crossing(previous, point, radius_sq) : point;
             return 1;
         }
@@ -129,7 +137,6 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
             return PURE_PURSUIT_STOP;
         }
 
-        state->locked_exit = selected;
         /* 兼容只提供到路口中心的路径，已延伸的路径不能再折返到出口。 */
         if (!junction->path_exit)
         {
@@ -151,6 +158,7 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
         state->clear_frames = 0U;
         return PURE_PURSUIT_STOP;
     }
+    if (selected) state->locked_exit = selected;
     /* 解锁计数只决定何时释放方向，等待期间继续跟踪当前帧的有效白线。 */
     if (!selected && state->locked_exit != 0U &&
         ++state->clear_frames >= config->junction_clear_frames)
@@ -164,8 +172,31 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
 
     /* IPM 坐标系中，x 向前为正，y 向左为正，曲率 kappa = 2*y / (x*x + y*y)。 */
     curvature = 2.0f * target.y / target_dist_sq;
+    float peak = fabsf(curvature);
+    if (config->near_lookahead_m > 0.0f)
+    {
+        /* 远点预判入弯。近点已经明显偏离时，防止锯齿的下一折拉偏本次转向。
+         * 近点还在正前方时保持远点指令，避免等到直角跟前才转。 */
+        ipm_ground_point_t near_target;
+        float near_sq = config->near_lookahead_m * config->near_lookahead_m;
+        if (target_dist_sq > near_sq && find_target(path, count, exit, near_sq, &near_target))
+        {
+            float near_curvature = 2.0f * near_target.y / distance_sq(near_target);
+            float weight = (fabsf(near_target.y) - PP_NEAR_BLEND_START_M) /
+                (PP_NEAR_BLEND_END_M - PP_NEAR_BLEND_START_M);
+            weight = fminf(1.0f, fmaxf(0.0f, weight));
+            /* 同向时不削弱远点已经预判到的急弯。 */
+            if (curvature * near_curvature <= 0.0f || fabsf(near_curvature) > peak)
+                curvature += weight * (near_curvature - curvature);
+            peak = fmaxf(peak, fabsf(near_curvature));
+        }
+    }
     speed = selected ? config->junction_speed_mps : config->cruise_speed_mps;
     if (target_dist_sq < radius_sq) speed *= sqrtf(target_dist_sq / radius_sq);
+
+    /* a = v^2 * |k|。连续反向弯中，两次转向相消时也要提前限速。 */
+    if (config->max_lateral_accel_mps2 > 0.0f && peak > 0.0f)
+        speed = fminf(speed, sqrtf(config->max_lateral_accel_mps2 / peak));
     if (curvature != 0.0f) speed = fminf(speed, config->max_omega_radps / fabsf(curvature));
     command->target_vel = speed;
     command->target_omega = speed * curvature;

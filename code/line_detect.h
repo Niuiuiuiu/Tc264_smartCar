@@ -32,7 +32,7 @@ uint16_t line_detect_wide_rejects(void);
 /**
  * @brief 从近端开始跟踪相连的白线，急弯时切换至逐列搜索。
  * @details 按路径顺序采样。遇断线或多个出口时结束普通路径。
- *          首次选线以图像中心列为参考。
+ *          只从近场选线，首次以图像中心列为参考。只有远处亮段时返回 0。
  * @param[in] image 摄像头灰度图像。
  * @param[out] points 中心点缓冲区，按从近到远的顺序写入。
  * @param[in] capacity points 缓冲区可容纳的点数。

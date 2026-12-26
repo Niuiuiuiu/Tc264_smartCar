@@ -2,6 +2,7 @@
 
 #if LINE_FOLLOW_ENABLE
 #include <string.h>
+#include <stdlib.h>
 #include "IfxStm.h"
 #include "IfxStm_reg.h"
 #include "chassis.h"
@@ -13,6 +14,9 @@ extern motor_ctrl_t motor_left, motor_right;
 #include "zf_driver_gpio.h"
 
 #define LINE_FOLLOW_FRAME_TIMEOUT_MS 100U
+#define LINE_MAX_SEED_SHIFT_PX 30   // 图像底行约 5 cm，超过后停车重新确认
+#define LINE_START_MPS 0.20f        // 起步第一拍的车速上限
+#define LINE_ACCEL_MPS2 1.2f        // 只限制提速，减速和停车立即生效
 #define LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES 2U //路口确认帧数
 #define LINE_FOLLOW_FINISH_FRAMES 3U  //停车确认帧数
 #define JUNCTION_DECIDE_M 0.22f     // 只看到左右支路时，接近后再选路
@@ -46,9 +50,11 @@ void line_follow_get_diagnostics(line_follow_diagnostics_t *out)
 static const pure_pursuit_config_t pursuit_cfg = {      //（puresuit基础配置）实车调试需要看情况修改
     .lookahead_m = 0.30f,
     .cruise_speed_mps = 0.42f,
-    .junction_speed_mps = 0.40f,
+    .junction_speed_mps = 0.30f,
     .max_omega_radps = 2.0f,
     .junction_clear_frames = 3U,
+    .near_lookahead_m = 0.18f,
+    .max_lateral_accel_mps2 = 0.50f,
 };
 
 /*
@@ -104,6 +110,7 @@ static volatile uint32_t camera_frame_tick;
 static uint32_t last_frame_edge;
 static uint32_t last_image_tick;
 static int near_col = -1;
+static float applied_velocity;  // 仅由控制中断更新，停车时清零
 static uint32_t last_control_tick;
 static uint32_t timeout_ticks;
 static float tick_seconds;
@@ -331,6 +338,7 @@ void line_follow_task_init(void)
     reset_observation();
     camera_ready = 0U;
     near_col = -1;
+    applied_velocity = 0.0f;
     last_frame_edge = 0U;
     last_image_tick = 0U;
     route_index = 0U;
@@ -351,6 +359,22 @@ void line_follow_task_init(void)
     camera_ready = (mt9v03x_double_init(mt9v03x_1) == 0U);
     last_control_tick = IfxStm_getLower(&MODULE_STM0);
     startup_tick = last_control_tick;
+}
+
+/* 第一次见线只记位置。丢失一帧时只保留参考列，不沿用上一次的速度。 */
+static line_follow_stop_reason_t check_entry(size_t count, uint8_t junction)
+{
+    /* 普通线至少需要两个采样间隔，真实分叉另有逐像素出口验证。 */
+    if (!count || (count < 3U && !junction) ||
+        (near_col >= 0 && abs((int)points[0].col - near_col) > LINE_MAX_SEED_SHIFT_PX))
+    {
+        if (++lost_frames >= 2U) near_col = -1;
+        return count ? STOP_NO_TARGET : STOP_NO_LINE;
+    }
+    uint8_t confirmed = near_col >= 0 && !lost_frames;
+    near_col = (int)points[0].col;
+    lost_frames = 0U;
+    return confirmed ? STOP_NONE : STOP_LINE_CONFIRM;
 }
 
 void line_follow_task_poll(void)
@@ -394,13 +418,8 @@ void line_follow_task_poll(void)
     }
 
     count = line_detect_with_hint(frame_copy, points, PATH_CAPACITY, near_col);
-    near_col = -1;
-    int seed = count && points[0].row >= MT9V03X_1_H - 1 - 2 * LINE_DETECT_ROW_STEP
-        ? (int)points[0].col : -1;
     junction_detect(frame_copy);
-    lost_frames = count ? 0U : lost_frames + 1U;
     next.diag.frame_id = ++frame_id;
-    next.diag.lost_frames = lost_frames;
     next.diag.pixel_count = (uint16_t)count;
     next.diag.wide_rejects = line_detect_wide_rejects();
     next.diag.exit_mask = junction_result.exit_mask;
@@ -411,6 +430,18 @@ void line_follow_task_poll(void)
     junction = count == pixel_count ? build_ground_junction(&junction_result)
                                     : (pure_pursuit_junction_t){0};
     next.diag.ground_count = (uint16_t)count;
+    /* 没有入口点时仍由原逻辑区分终点、丢线和投影失败。 */
+    line_follow_stop_reason_t entry = check_entry(count, junction.detected);
+    next.diag.lost_frames = lost_frames;
+    if (count && entry != STOP_NONE)
+    {
+        reset_observation();
+        finish_frames = 0U;
+        pursuit_state.clear_frames = 0U;
+        next.diag.reason = entry;
+        publish_setpoint(&next);
+        return;
+    }
     uint8_t projected_mask = junction.exit_mask;
     uint8_t approach = junction.detected;
     if (approach)
@@ -486,7 +517,6 @@ void line_follow_task_poll(void)
         route_step = ROUTE_IDLE;
         junction_confirm_frames = 0U;
     }
-    if (next.status != PURE_PURSUIT_STOP) near_col = seed;
     publish_setpoint(&next);
 }
 
@@ -503,7 +533,8 @@ void line_follow_task_control_tick(void)
     d.age_ms = d.frame_id ? (float)(now - setpoint.frame_tick) * tick_seconds * 1000.0f : -1.0f;
     if (!camera_ready) d.reason = STOP_CAMERA_NOT_READY;
     else if (elapsed == 0U || elapsed >= timeout_ticks) d.reason = STOP_CONTROL_TIMEOUT;
-    else if (d.reason == STOP_NONE && d.frame_id && now - setpoint.frame_tick >= timeout_ticks)
+    else if ((d.reason == STOP_NONE || d.reason == STOP_LINE_CONFIRM) &&
+             d.frame_id && now - setpoint.frame_tick >= timeout_ticks)
         d.reason = STOP_CAMERA_TIMEOUT;
     else if (!d.frame_id && d.reason == STOP_NONE)
         d.reason = now - startup_tick >= timeout_ticks ? STOP_CAMERA_TIMEOUT : STOP_CAMERA_NOT_READY;
@@ -512,20 +543,32 @@ void line_follow_task_control_tick(void)
         setpoint.status == PURE_PURSUIT_STOP || now - setpoint.frame_tick >= timeout_ticks)
     {
         chassis_stop();
+        applied_velocity = 0.0f;
         setpoint.status = PURE_PURSUIT_STOP;
         if (d.reason == STOP_NONE) d.reason = STOP_INVALID_PARAM;
-        /* 首帧前等待不计停车，也不遮盖第一帧的故障。 */
-        if (applied.reason != STOP_NONE && applied.reason != STOP_CAMERA_NOT_READY)
+        /* 等待首帧或确认入口不计停车，也不遮盖随后的故障。 */
+        if (applied.reason != STOP_NONE && applied.reason != STOP_CAMERA_NOT_READY &&
+            applied.reason != STOP_LINE_CONFIRM)
             d.reason = applied.reason;
-        else if (d.reason != STOP_CAMERA_NOT_READY)
+        else if (d.reason != STOP_CAMERA_NOT_READY && d.reason != STOP_LINE_CONFIRM)
             ++d.stop_events;
         d.left_speed = -(float)motor_left.info.encode;
         d.right_speed = (float)motor_right.info.encode;
     }
     else
     {
-        chassis_ctrl(setpoint.command.target_vel, setpoint.command.target_omega,
-            (float)elapsed * tick_seconds);
+        /* 按实际控制周期限制提速，角速度同比缩放以保留路径曲率。 */
+        float dt = (float)elapsed * tick_seconds;
+        float limit = applied_velocity > 0.0f ? applied_velocity + LINE_ACCEL_MPS2 * dt : LINE_START_MPS;
+        float speed = setpoint.command.target_vel;
+        float omega = setpoint.command.target_omega;
+        if (speed > limit)
+        {
+            omega *= limit / speed;
+            speed = limit;
+        }
+        applied_velocity = speed;
+        chassis_ctrl(speed, omega, dt);
         d.status = (uint8_t)setpoint.status;
         d.left_target = motor_left.target_speed;
         d.right_target = -motor_right.target_speed;
