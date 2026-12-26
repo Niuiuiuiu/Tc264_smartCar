@@ -93,14 +93,16 @@ int core0_main(void)
         {
             last_vofa_tick = now;
 
-            uint32_t interrupt_state = interrupt_global_disable();
+            line_follow_diagnostics_t d;
+            line_follow_get_diagnostics(&d);
             const float data[] = {
-                motor_left.target_speed,
-                (float)motor_left.info.speed,
-                -motor_right.target_speed,
-                -(float)motor_right.info.speed
+                d.left_target, d.left_speed, d.right_target, d.right_speed,
+                (float)d.status, (float)d.pixel_count, (float)d.ground_count,
+                (float)d.exit_mask, (float)d.locked_exit, (float)d.reason,
+                (float)d.lost_frames, (float)d.frame_id, d.age_ms,
+                (float)d.wide_rejects, (float)d.stop_events,
+                d.junction_x_m, (float)d.exit_lost_frames  // I15¡¢I16
             };
-            interrupt_global_enable(interrupt_state);
 
             uart_write_buffer(WIRELESS_UART_INDEX, (const uint8 *)data, sizeof(data));
             uart_write_buffer(WIRELESS_UART_INDEX, vofa_tail, sizeof(vofa_tail));

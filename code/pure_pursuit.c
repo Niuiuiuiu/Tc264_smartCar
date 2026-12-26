@@ -113,6 +113,7 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
     float curvature;
     float speed;
 
+    if (state) state->failure = PP_FAILURE_INVALID;
     if (command == NULL) return PURE_PURSUIT_STOP;
     *command = (pure_pursuit_command_t){0};
     if (state == NULL || !valid_config(config) || (path == NULL && count != 0U))
@@ -123,7 +124,10 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
     {
         state->clear_frames = 0U;
         if (!selected || (junction->path_exit && junction->path_exit != selected))
+        {
+            state->failure = PP_FAILURE_EXIT;
             return PURE_PURSUIT_STOP;
+        }
 
         state->locked_exit = selected;
         /* 兼容只提供到路口中心的路径，已延伸的路径不能再折返到出口。 */
@@ -135,6 +139,7 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
         }
     }
 
+    state->failure = PP_FAILURE_TARGET;
     radius_sq = config->lookahead_m * config->lookahead_m;
     if (!find_target(path, count, exit, radius_sq, &target))
     {
@@ -154,6 +159,7 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
         state->clear_frames = 0U;
     }
 
+    state->failure = PP_FAILURE_NONE;
     target_dist_sq = distance_sq(target);
 
     /* IPM 坐标系中，x 向前为正，y 向左为正，曲率 kappa = 2*y / (x*x + y*y)。 */

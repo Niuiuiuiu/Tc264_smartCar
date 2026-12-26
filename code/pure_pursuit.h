@@ -32,11 +32,16 @@ typedef struct
     uint8_t junction_clear_frames; /**< 解除出口锁定所需的连续无路口且可循迹的帧数。 */
 } pure_pursuit_config_t;
 
+typedef enum {
+    PP_FAILURE_NONE, PP_FAILURE_INVALID, PP_FAILURE_EXIT, PP_FAILURE_TARGET
+} pure_pursuit_failure_t;
+
 /** @brief 跨帧保存的路口状态，首次调用前清零。 */
 typedef struct
 {
     uint8_t locked_exit;   /**< 已锁定出口的单个位标志，0 表示未锁定。 */
     uint8_t clear_frames; /**< 锁定期间连续收到的无路口且可循迹的帧数。 */
+    pure_pursuit_failure_t failure;  // 最近一次计算的失败原因
 } pure_pursuit_state_t;
 
 /** @brief 当前帧的路口检测结果及出口地面坐标。 */

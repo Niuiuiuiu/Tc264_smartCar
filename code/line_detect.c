@@ -20,6 +20,12 @@ junction_result_t junction_result; //记录路口信息
 typedef uint8_t (*gray_image_t)[MT9V03X_1_W];
 typedef struct { int lo, hi; } span_t;
 static junction_result_t candidate;
+static uint16_t wide_rejects;
+
+uint16_t line_detect_wide_rejects(void)
+{
+    return wide_rejects;
+}
 
 static int midpoint(span_t s) { return (s.lo + s.hi) / 2; }
 static int span_width(span_t s) { return s.hi - s.lo + 1; }
@@ -89,12 +95,12 @@ static int seed_line(gray_image_t image, span_t *seed, int hint)
             if (span_width(s) < (int)LINE_DETECT_MIN_WIDTH_PX) continue;
             if (span_width(s) > LINE_DETECT_MAX_WIDTH_PX && !near_band(y, s))
             {
-                if (y < MT9V03X_1_H / 2) continue;
+                if (y < MT9V03X_1_H / 2) { ++wide_rejects; continue; }
                 int entry = limit(MT9V03X_1_W / 2, s.lo, s.hi);
                 line_point_t center = {(uint16_t)entry, (uint16_t)y};
                 /* 看不到入口时，孤立的双向横带无法确定来向，不凭空生成岔口。 */
                 uint8_t mask = inspect_turn(image, center).exit_mask;
-                if (!(mask & 5U) || mask == 5U) continue;
+                if (!(mask & 5U) || mask == 5U) { ++wide_rejects; continue; }
                 s.lo = s.hi = entry;
             }
             else if (!continues_up(image, y, s)) continue;
@@ -164,6 +170,7 @@ static junction_result_t inspect_turn(gray_image_t image, line_point_t center)
 
 size_t line_detect_with_hint(gray_image_t image, line_point_t *out, size_t capacity, int hint)
 {
+    wide_rejects = 0U;
     candidate = (junction_result_t){0};
     span_t span;
     if (!capacity || !out || !image) return 0U;

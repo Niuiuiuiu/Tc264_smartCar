@@ -25,7 +25,9 @@ typedef struct
 } junction_result_t;
 
 extern line_point_t points[MT9V03X_1_H / LINE_DETECT_ROW_STEP]; // 记录每行的白线中心点
-extern junction_result_t junction_result; //记录路口信息
+extern junction_result_t junction_result;
+/** 上一次入口搜索拒绝的超宽亮段数。 */
+uint16_t line_detect_wide_rejects(void);
 
 /**
  * @brief 从近端开始跟踪相连的白线，急弯时切换至逐列搜索。

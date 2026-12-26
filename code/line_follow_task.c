@@ -5,6 +5,8 @@
 #include "IfxStm.h"
 #include "IfxStm_reg.h"
 #include "chassis.h"
+#include "motor_ctrl.h"
+extern motor_ctrl_t motor_left, motor_right;
 #include "pure_pursuit.h"
 #include "zf_common_interrupt.h"
 #include "zf_driver_exti.h"
@@ -13,6 +15,12 @@
 #define LINE_FOLLOW_FRAME_TIMEOUT_MS 100U
 #define LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES 2U //Â·¿ÚÈ·ÈÏÖ¡Êý
 #define LINE_FOLLOW_FINISH_FRAMES 3U  //Í£³µÈ·ÈÏÖ¡Êý
+#define JUNCTION_DECIDE_M 0.22f     // Ö»¿´µ½×óÓÒÖ§Â·Ê±£¬½Ó½üºóÔÙÑ¡Â·
+#define JUNCTION_HOLD_M 0.14f       // Ì«½üÊ±²»ÔÙÑØÈë¿Ú¼ÌÐø½Ó½ü
+#define JUNCTION_APPROACH_MPS 0.30f
+#define EXIT_GRACE_FRAMES 2U
+#define EXIT_RESELECT_FRAMES 6U
+#define EXIT_STABLE_FRAMES 3U
 #define PATH_CAPACITY (sizeof(points) / sizeof(points[0]))
 #define EXIT_CAPACITY ((MT9V03X_1_W + LINE_DETECT_ROW_STEP - 1U) / LINE_DETECT_ROW_STEP)
 
@@ -21,7 +29,19 @@ typedef struct
     pure_pursuit_command_t command;  //¸øµ×ÅÌµÄËÙ¶ÈÖ¸ÁîºÍ½ÇËÙ¶ÈÖ¸Áî
     pure_pursuit_status_t status;   //Ñ­¼£×´Ì¬ ÆÕÍ¨Ñ­¼£ TRACK¡¢Â·¿ÚÑ­¼£ JUNCTION£¬»òÍ£³µ STOP¡£
     uint32_t frame_tick;    //ÉãÏñÍ·Íê³ÉÕâÒ»Ö¡²É¼¯Ê±µÄ STM ¼ÆÊýÖµ£¬µ¥Î»ÊÇ¼ÆÊ±Æ÷ tick¡£
+    line_follow_diagnostics_t diag;
 } line_follow_setpoint_t;
+
+static volatile line_follow_diagnostics_t applied;
+static uint32_t frame_id, lost_frames, startup_tick;
+
+void line_follow_get_diagnostics(line_follow_diagnostics_t *out)
+{
+    if (!out) return;
+    uint32_t saved = interrupt_global_disable();
+    *out = applied;
+    interrupt_global_enable(saved);
+}
 
 static const pure_pursuit_config_t pursuit_cfg = {      //£¨puresuit»ù´¡ÅäÖÃ£©Êµ³µµ÷ÊÔÐèÒª¿´Çé¿öÐÞ¸Ä
     .lookahead_m = 0.30f,
@@ -52,6 +72,21 @@ static enum                     //µ±Ç°Â·¿Ú´¦Àíµ½ÄÄÒ»²½¡£ROUTE_IDLE ÊÇ»¹Î´È·ÈÏÐèÒ
     ROUTE_FOLLOWING_EXIT
 } route_step;
 static uint8_t junction_confirm_frames;
+static uint8_t straight_frames;
+static uint16_t exit_lost_frames;
+static uint8_t alternate_exit, alternate_frames;
+
+static void reset_exit_watch(void)
+{
+    exit_lost_frames = 0U;
+    alternate_exit = alternate_frames = 0U;
+}
+
+static void reset_observation(void)
+{
+    reset_exit_watch();
+    straight_frames = junction_confirm_frames = 0U;
+}
 static uint8_t finish_frames;
 
 /* CPU0 Í¨¹ýÈ«¾ÖµØÖ··ÃÎÊÕâ¿é RAM£¬¸ø±¾µØ RAM Áô³ö¿Õ¼ä¡£ */
@@ -148,11 +183,61 @@ static pure_pursuit_junction_t build_ground_junction(const junction_result_t *pi
     return junction;
 }
 
+/* ±£³ÖÔ­ËøÖ±µ½Ô­³ö¿Ú»Ö¸´£¬»òÄ¬ÈÏÄ£Ê½ÏÂÁ¬ÐøÑéÖ¤ÁËÌæ´ú³ö¿Ú¡£ */
+static void watch_locked_exit(pure_pursuit_junction_t *junction, float distance,
+                              size_t count, uint8_t use_route)
+{
+    uint8_t locked = pursuit_state.locked_exit;
+    if (!locked || !junction->detected || (junction->exit_mask & locked))
+    {
+        reset_exit_watch();
+        return;
+    }
+    if (exit_lost_frames < UINT16_MAX) ++exit_lost_frames;
+    /* Í¶Ó°Ê§°Ü²»ÊÓÎªÎïÀí³ö¿Ú¸Ä±ä¡£Ö¸¶¨Â·Ïß¾ø²»×Ô¶¯¸ÄµÀ¡£ */
+    if (use_route || (junction_result.exit_mask & locked) || !junction->exit_mask)
+    {
+        alternate_exit = alternate_frames = 0U;
+        return;
+    }
+    pure_pursuit_state_t unlocked = {0};
+    uint8_t choice = pure_pursuit_select_exit(&unlocked, junction);
+    if (choice != alternate_exit)
+    {
+        alternate_exit = choice;
+        alternate_frames = 0U;
+    }
+    if (alternate_frames < EXIT_STABLE_FRAMES) ++alternate_frames;
+    if (exit_lost_frames >= EXIT_RESELECT_FRAMES &&
+        alternate_frames >= EXIT_STABLE_FRAMES && choice && count >= 2U)
+    {
+        pursuit_state.locked_exit = 0U;
+        pursuit_state.clear_frames = 0U;
+        reset_exit_watch();
+    }
+    else if (exit_lost_frames <= EXIT_GRACE_FRAMES && count >= 2U &&
+             distance > JUNCTION_HOLD_M)
+    {
+        junction->detected = 0U;  // ½ö¸úµ½Èë¿ÚÖÐÐÄ£¬²»ÑÓÉìµ½ÆäËû³ö¿Ú
+    }
+}
+
 /* Ò»Ìõ¿É×ßµÄÏß°´ÆÕÍ¨ÍäµÀ´¦Àí¡£Ä¬ÈÏÑ¡Â·ºÍÂ·Ïß±í¶¼ÒªÇóÁ¬Ðø¶àÖ¡¿´µ½·Ö²æ¡£ */
-static uint8_t prepare_route(pure_pursuit_junction_t *junction, size_t line_count)
+static uint8_t prepare_route(pure_pursuit_junction_t *junction, size_t line_count,
+                             float distance)
 {
     uint8_t use_route = junction_route[0] != 0U;
     uint8_t requested_exit = junction_route[route_index];
+
+    if (!junction->detected)
+    {
+        reset_observation();
+    }
+    else if (junction->exit_mask & PURE_PURSUIT_EXIT_STRAIGHT)
+    {
+        if (straight_frames < LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES) ++straight_frames;
+    }
+    else straight_frames = 0U;
 
     if (use_route && !requested_exit && !junction_result.valid && line_count == 0U)
     {
@@ -178,6 +263,14 @@ static uint8_t prepare_route(pure_pursuit_junction_t *junction, size_t line_coun
             junction->detected = 0U;
             return 1U;
         }
+        /* Ä¬ÈÏÑ¡Â·Ê±£¬Ô¶´¦µÄ×óÓÒ·Ö²æ¿ÉÄÜÔÚ½Ó½üºó²ÅÂ¶³öÖ±ÐÐÏß¡£ */
+        if (!use_route && straight_frames < LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES &&
+            (distance > JUNCTION_DECIDE_M ||
+             ((junction->exit_mask & PURE_PURSUIT_EXIT_STRAIGHT) && distance > JUNCTION_HOLD_M)))
+        {
+            junction->detected = 0U;
+            return 1U;
+        }
         if (use_route)
         {
             if (!requested_exit) return 0U;
@@ -185,6 +278,7 @@ static uint8_t prepare_route(pure_pursuit_junction_t *junction, size_t line_coun
         }
     }
 
+    watch_locked_exit(junction, distance, line_count, use_route);
     if (use_route)
         junction->exit_mask &= requested_exit;
     return 1U;
@@ -231,6 +325,11 @@ void line_follow_task_init(void)
 {
     uint32_t frequency = IfxStm_getFrequency(&MODULE_STM0);
 
+    applied = (line_follow_diagnostics_t){0};
+    setpoint = (line_follow_setpoint_t){0};
+    frame_id = lost_frames = 0U;
+    reset_observation();
+    camera_ready = 0U;
     near_col = -1;
     last_frame_edge = 0U;
     last_image_tick = 0U;
@@ -251,6 +350,7 @@ void line_follow_task_init(void)
     timeout_ticks = (uint32_t)((uint64_t)frequency * LINE_FOLLOW_FRAME_TIMEOUT_MS / 1000U);
     camera_ready = (mt9v03x_double_init(mt9v03x_1) == 0U);
     last_control_tick = IfxStm_getLower(&MODULE_STM0);
+    startup_tick = last_control_tick;
 }
 
 void line_follow_task_poll(void)
@@ -265,8 +365,13 @@ void line_follow_task_poll(void)
     {
         return;
     }
+    next.diag.junction_x_m = -1.0f;
+    next.diag.locked_exit = pursuit_state.locked_exit;
+    next.diag.frame_id = frame_id;
     if (edge - last_frame_edge != 2U || next.frame_tick - last_image_tick >= timeout_ticks)
     {
+        reset_observation();
+        lost_frames = 0U;
         near_col = -1;
         pursuit_state.clear_frames = 0U;
         junction_confirm_frames = 0U;
@@ -281,6 +386,9 @@ void line_follow_task_poll(void)
         junction_confirm_frames = 0U;
         finish_frames = 0U;
         near_col = -1;
+        reset_observation();
+        next.diag.reason = STOP_CAMERA_TIMEOUT;
+        lost_frames = 0U;
         publish_setpoint(&next);
         return;
     }
@@ -290,35 +398,82 @@ void line_follow_task_poll(void)
     int seed = count && points[0].row >= MT9V03X_1_H - 1 - 2 * LINE_DETECT_ROW_STEP
         ? (int)points[0].col : -1;
     junction_detect(frame_copy);
+    lost_frames = count ? 0U : lost_frames + 1U;
+    next.diag.frame_id = ++frame_id;
+    next.diag.lost_frames = lost_frames;
+    next.diag.pixel_count = (uint16_t)count;
+    next.diag.wide_rejects = line_detect_wide_rejects();
+    next.diag.exit_mask = junction_result.exit_mask;
     /* ·Ö²æÇ°ÒÑÓÐÍêÕûµÄÈë¿Ú¶Î£¬ºáÏòÂ·¾¶µÄÐÐºÅ²»Ò»¶¨µ¥µ÷¡£
      * Í¶Ó°ÖÐ¶ÏÊ±Ö»Ê¹ÓÃÓÐÐ§Ç°×º£¬²»Ëø¶¨¶ÏµãÖ®ºóµÄ³ö¿Ú¡£ */
     size_t pixel_count = count;
     count = build_ground_path(pixel_count);
     junction = count == pixel_count ? build_ground_junction(&junction_result)
                                     : (pure_pursuit_junction_t){0};
+    next.diag.ground_count = (uint16_t)count;
+    uint8_t projected_mask = junction.exit_mask;
     uint8_t approach = junction.detected;
-    if (!prepare_route(&junction, count))
+    if (approach)
     {
+        if (ipm_point_to_ground(&junction_result.center, &ground_path[count]) != IPM_OK)
+        {
+            reset_observation();
+            pursuit_state.clear_frames = 0U;
+            next.diag.reason = STOP_IPM_FAILED;
+            publish_setpoint(&next);
+            return;
+        }
+        next.diag.junction_x_m = ground_path[count].x;
+    }
+    if (!prepare_route(&junction, count, next.diag.junction_x_m))
+    {
+        if (pixel_count && !count) next.diag.reason = STOP_IPM_FAILED;
+        else if (finish_frames || (approach && !junction_route[route_index]))
+            next.diag.reason = STOP_FINISH;
+        else next.diag.reason = STOP_ROUTE_MISMATCH;
         pursuit_state.clear_frames = 0U;
         publish_setpoint(&next);
         return;
     }
 
+    next.diag.exit_lost_frames = exit_lost_frames;
     if (approach)
     {
-        if (ipm_point_to_ground(&junction_result.center, &ground_path[count]) != IPM_OK)
-        {
-            pursuit_state.clear_frames = 0U;
-            publish_setpoint(&next);
-            return;
-        }
         ++count;
         if (junction.detected)
             count = extend_ground_path(count, &junction);
     }
 
-    next.status = pure_pursuit_update(&pursuit_state, &pursuit_cfg, ground_path,
+    next.diag.ground_count = (uint16_t)count;
+    uint8_t observing = approach && !junction.detected;
+    pure_pursuit_config_t cfg = pursuit_cfg;
+    if (observing)
+    {
+        pursuit_state.clear_frames = 0U;
+        cfg.cruise_speed_mps = JUNCTION_APPROACH_MPS;
+        cfg.junction_speed_mps = JUNCTION_APPROACH_MPS;
+    }
+    next.status = pure_pursuit_update(&pursuit_state, &cfg, ground_path,
         count, &junction, &next.command);
+    if (observing) pursuit_state.clear_frames = 0U;
+
+    next.diag.locked_exit = pursuit_state.locked_exit;
+    if (next.status == PURE_PURSUIT_STOP)
+    {
+        if (pursuit_state.failure == PP_FAILURE_INVALID)
+            next.diag.reason = STOP_INVALID_PARAM;
+        else if (pursuit_state.failure == PP_FAILURE_EXIT)
+        {
+            uint8_t required = pursuit_state.locked_exit;
+            if (!required && junction_route[0]) required = junction_route[route_index];
+            if (!required || ((required & junction_result.exit_mask) && !(required & projected_mask)))
+                next.diag.reason = STOP_IPM_FAILED;
+            else next.diag.reason = pursuit_state.locked_exit ? STOP_EXIT_LOST : STOP_ROUTE_MISMATCH;
+        }
+        else if (!pixel_count) next.diag.reason = STOP_NO_LINE;
+        else if (!count) next.diag.reason = STOP_IPM_FAILED;
+        else next.diag.reason = STOP_NO_TARGET;
+    }
 
     if (route_step == ROUTE_WAITING_FOR_EXIT && next.status == PURE_PURSUIT_JUNCTION)
     {
@@ -341,15 +496,42 @@ void line_follow_task_control_tick(void)
     uint32_t elapsed = now - last_control_tick;
     last_control_tick = now;
 
+    /* Ö»ÔÚÊµ¼Ê¿ØÖÆÖÜÆÚËø´æÍ£³µÊÂ¼þ£¬Ö÷Ñ­»··¢²¼µÄÐÂÖ¡²»»áÌáÇ°Çå³ýÔ­Òò¡£ */
+    line_follow_diagnostics_t d = setpoint.diag;
+    d.stop_events = applied.stop_events;
+    if (!d.frame_id) d.junction_x_m = -1.0f;
+    d.age_ms = d.frame_id ? (float)(now - setpoint.frame_tick) * tick_seconds * 1000.0f : -1.0f;
+    if (!camera_ready) d.reason = STOP_CAMERA_NOT_READY;
+    else if (elapsed == 0U || elapsed >= timeout_ticks) d.reason = STOP_CONTROL_TIMEOUT;
+    else if (d.reason == STOP_NONE && d.frame_id && now - setpoint.frame_tick >= timeout_ticks)
+        d.reason = STOP_CAMERA_TIMEOUT;
+    else if (!d.frame_id && d.reason == STOP_NONE)
+        d.reason = now - startup_tick >= timeout_ticks ? STOP_CAMERA_TIMEOUT : STOP_CAMERA_NOT_READY;
+
     if (!camera_ready || elapsed == 0U || elapsed >= timeout_ticks ||
         setpoint.status == PURE_PURSUIT_STOP || now - setpoint.frame_tick >= timeout_ticks)
     {
         chassis_stop();
         setpoint.status = PURE_PURSUIT_STOP;
-        return;
+        if (d.reason == STOP_NONE) d.reason = STOP_INVALID_PARAM;
+        /* Ê×Ö¡Ç°µÈ´ý²»¼ÆÍ£³µ£¬Ò²²»ÕÚ¸ÇµÚÒ»Ö¡µÄ¹ÊÕÏ¡£ */
+        if (applied.reason != STOP_NONE && applied.reason != STOP_CAMERA_NOT_READY)
+            d.reason = applied.reason;
+        else if (d.reason != STOP_CAMERA_NOT_READY)
+            ++d.stop_events;
+        d.left_speed = -(float)motor_left.info.encode;
+        d.right_speed = (float)motor_right.info.encode;
     }
-
-    chassis_ctrl(setpoint.command.target_vel, setpoint.command.target_omega,
-        (float)elapsed * tick_seconds);
+    else
+    {
+        chassis_ctrl(setpoint.command.target_vel, setpoint.command.target_omega,
+            (float)elapsed * tick_seconds);
+        d.status = (uint8_t)setpoint.status;
+        d.left_target = motor_left.target_speed;
+        d.right_target = -motor_right.target_speed;
+        d.left_speed = (float)motor_left.info.speed;
+        d.right_speed = -(float)motor_right.info.speed;
+    }
+    applied = d;
 }
 #endif

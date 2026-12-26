@@ -11,6 +11,35 @@
 #define LINE_FOLLOW_CONTROL_MS 10U
 
 #if LINE_FOLLOW_ENABLE
+/** VOFA I9，数值固定。一次停车保留首次原因，恢复行驶后清零。 */
+typedef enum {
+    STOP_NONE = 0,
+    STOP_NO_LINE = 1,
+    STOP_IPM_FAILED = 2,
+    STOP_NO_TARGET = 3,
+    STOP_EXIT_LOST = 4,
+    STOP_ROUTE_MISMATCH = 5,
+    STOP_CAMERA_TIMEOUT = 6,
+    STOP_CONTROL_TIMEOUT = 7,
+    STOP_FINISH = 8,
+    STOP_INVALID_PARAM = 9,
+    STOP_CAMERA_NOT_READY = 10
+} line_follow_stop_reason_t;
+
+typedef struct {
+    float left_target, left_speed, right_target, right_speed;
+    uint8_t status, exit_mask, locked_exit;
+    uint16_t pixel_count, ground_count, wide_rejects;
+    line_follow_stop_reason_t reason;
+    uint32_t lost_frames, frame_id, stop_events;
+    float junction_x_m;  // 路口中心纵向距离，未检测到或投影失败为 -1
+    uint16_t exit_lost_frames;  // 连续看到分叉但缺少已锁出口的帧数
+    float age_ms;  // 首帧前为 -1
+} line_follow_diagnostics_t;
+
+/** 读取最近一次控制中断实际使用的快照，轮速统一前进为正。 */
+void line_follow_get_diagnostics(line_follow_diagnostics_t *out);
+
 /** @brief 在 CPU0 上初始化底盘、IPM 和摄像头，随后可启动控制定时器。 */
 void line_follow_task_init(void);
 
