@@ -38,6 +38,17 @@ static uint8_t junction_exits(const pure_pursuit_junction_t *junction)
     return mask;
 }
 
+uint8_t pure_pursuit_select_exit(const pure_pursuit_state_t *state,
+    const pure_pursuit_junction_t *junction)
+{
+    if (state == NULL || junction == NULL || !junction->detected) return 0U;
+    uint8_t mask = junction_exits(junction);
+    if (state->locked_exit != 0U) return mask & state->locked_exit;
+    if (mask & PURE_PURSUIT_EXIT_STRAIGHT) return PURE_PURSUIT_EXIT_STRAIGHT;
+    if (mask & PURE_PURSUIT_EXIT_LEFT) return PURE_PURSUIT_EXIT_LEFT;
+    return mask & PURE_PURSUIT_EXIT_RIGHT;
+}
+
 /* 求从前视圆内到圆外的路径线段与圆的交点。 */
 static ipm_ground_point_t circle_crossing(ipm_ground_point_t a,
     ipm_ground_point_t b, float radius_sq)
@@ -59,33 +70,34 @@ static ipm_ground_point_t circle_crossing(ipm_ground_point_t a,
     return b;
 }
 
-/* 路径未到达前视圆时，以最后一个有效路径点为目标。 */
+/* 路径未到达前视圆时，以连续路径上最远的有效点为目标。 */
 static int find_target(const ipm_ground_point_t *path, size_t count,
     const ipm_ground_point_t *exit, float radius_sq, ipm_ground_point_t *out)
 {
     size_t i;
     int found = 0;
-    int adjacent = 0;
+    float farthest = 0.0f;
     ipm_ground_point_t previous = {0.0f, 0.0f};
 
     for (i = 0; i < count || (i == count && exit != NULL); ++i)
     {
         ipm_ground_point_t point = (i == count) ? *exit : path[i];
         if (!usable_point(point))
+            break;
+        float dist = distance_sq(point);
+        if (dist >= radius_sq)
         {
-            adjacent = 0;
-            continue;
-        }
-        found = 1;
-        if (distance_sq(point) >= radius_sq)
-        {
-            *out = adjacent ? circle_crossing(previous, point, radius_sq) : point;
+            *out = found ? circle_crossing(previous, point, radius_sq) : point;
             return 1;
         }
+        if (dist >= farthest)
+        {
+            farthest = dist;
+            *out = point;
+        }
         previous = point;
-        adjacent = 1;
+        found = 1;
     }
-    if (found) *out = previous;
     return found;
 }
 
@@ -106,24 +118,21 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
     if (state == NULL || !valid_config(config) || (path == NULL && count != 0U))
         return PURE_PURSUIT_STOP;
 
+    uint8_t selected = pure_pursuit_select_exit(state, junction);
     if (junction != NULL && junction->detected)
     {
-        uint8_t mask = junction_exits(junction);
         state->clear_frames = 0U;
-        if (state->locked_exit == 0U)
-        {
-            if (mask & PURE_PURSUIT_EXIT_STRAIGHT)
-                state->locked_exit = PURE_PURSUIT_EXIT_STRAIGHT;
-            else if (mask & PURE_PURSUIT_EXIT_LEFT)
-                state->locked_exit = PURE_PURSUIT_EXIT_LEFT;
-            else if (mask & PURE_PURSUIT_EXIT_RIGHT)
-                state->locked_exit = PURE_PURSUIT_EXIT_RIGHT;
-        }
-        if (!(mask & state->locked_exit)) return PURE_PURSUIT_STOP;
+        if (!selected || (junction->path_exit && junction->path_exit != selected))
+            return PURE_PURSUIT_STOP;
 
-        if (state->locked_exit == PURE_PURSUIT_EXIT_STRAIGHT) exit = &junction->straight;
-        else if (state->locked_exit == PURE_PURSUIT_EXIT_LEFT) exit = &junction->left;
-        else exit = &junction->right;
+        state->locked_exit = selected;
+        /* 兼容只提供到路口中心的路径，已延伸的路径不能再折返到出口。 */
+        if (!junction->path_exit)
+        {
+            if (selected == PURE_PURSUIT_EXIT_STRAIGHT) exit = &junction->straight;
+            else if (selected == PURE_PURSUIT_EXIT_LEFT) exit = &junction->left;
+            else exit = &junction->right;
+        }
     }
 
     radius_sq = config->lookahead_m * config->lookahead_m;
@@ -137,11 +146,10 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
         state->clear_frames = 0U;
         return PURE_PURSUIT_STOP;
     }
-    if (exit == NULL && state->locked_exit != 0U)
+    /* 解锁计数只决定何时释放方向，等待期间继续跟踪当前帧的有效白线。 */
+    if (!selected && state->locked_exit != 0U &&
+        ++state->clear_frames >= config->junction_clear_frames)
     {
-        /* 连续收到足够多帧未检测到路口且可循迹的新图像后，才解除出口锁定。 */
-        if (++state->clear_frames < config->junction_clear_frames)
-            return PURE_PURSUIT_STOP;
         state->locked_exit = 0U;
         state->clear_frames = 0U;
     }
@@ -150,10 +158,10 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
 
     /* IPM 坐标系中，x 向前为正，y 向左为正，曲率 kappa = 2*y / (x*x + y*y)。 */
     curvature = 2.0f * target.y / target_dist_sq;
-    speed = exit != NULL ? config->junction_speed_mps : config->cruise_speed_mps;
+    speed = selected ? config->junction_speed_mps : config->cruise_speed_mps;
     if (target_dist_sq < radius_sq) speed *= sqrtf(target_dist_sq / radius_sq);
     if (curvature != 0.0f) speed = fminf(speed, config->max_omega_radps / fabsf(curvature));
     command->target_vel = speed;
     command->target_omega = speed * curvature;
-    return exit != NULL ? PURE_PURSUIT_JUNCTION : PURE_PURSUIT_TRACK;
+    return selected ? PURE_PURSUIT_JUNCTION : PURE_PURSUIT_TRACK;
 }

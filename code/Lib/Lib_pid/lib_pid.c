@@ -67,7 +67,7 @@ static float pid_apply(lib_pid_t *pid, float error, float p_term,
 }
 
 static float pid_standard_calc(lib_pid_t *pid, float target, float measure,
-                               float ff_g, float ff_y, float dt)
+                               float ff_g, float ff_y, float dt, float alpha)
 {
     float error = target - measure;
     float p_term = pid->kp * error;
@@ -76,7 +76,7 @@ static float pid_standard_calc(lib_pid_t *pid, float target, float measure,
                   + pid_clamp_symmetric(ff_y * pid->kff_y, pid->max_ff_y);
 
     pid_update_error(pid, error);
-    return pid_apply(pid, error, p_term, d_term, ff_term, dt);
+    return pid_apply(pid, alpha * error, p_term, d_term, ff_term, dt);
 }
 
 void lib_pid_reset(lib_pid_t *pid)
@@ -132,11 +132,17 @@ float lib_pid_calc(lib_pid_t *pid, float target, float measure, float dt)
     if (!(dt > 0.0f)) {
         return pid->out;
     }
-    return pid_standard_calc(pid, target, measure, 0.0f, 0.0f, dt);
+    return pid_standard_calc(pid, target, measure, 0.0f, 0.0f, dt, 1.0f);
 }
 
 float lib_pid_ff_calc(lib_pid_t *pid, float target, float measure,
                       float ff_g, float ff_y, float dt)
+{
+    return lib_pid_ff_calc_scaled(pid, target, measure, ff_g, ff_y, dt, 1.0f);
+}
+
+float lib_pid_ff_calc_scaled(lib_pid_t *pid, float target, float measure,
+                             float ff_g, float ff_y, float dt, float alpha)
 {
     if (!pid) {
         return 0.0f;
@@ -144,7 +150,9 @@ float lib_pid_ff_calc(lib_pid_t *pid, float target, float measure,
     if (!(dt > 0.0f)) {
         return pid->out;
     }
-    return pid_standard_calc(pid, target, measure, ff_g, ff_y, dt);
+    if (!(alpha >= 0.0f)) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+    return pid_standard_calc(pid, target, measure, ff_g, ff_y, dt, alpha);
 }
 
 float lib_pid_pos_calc(lib_pid_t *pid, float target, float measure,

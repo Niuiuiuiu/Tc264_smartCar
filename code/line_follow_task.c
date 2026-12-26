@@ -14,6 +14,7 @@
 #define LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES 2U //路口确认帧数
 #define LINE_FOLLOW_FINISH_FRAMES 3U  //停车确认帧数
 #define PATH_CAPACITY (sizeof(points) / sizeof(points[0]))
+#define EXIT_CAPACITY ((MT9V03X_1_W + LINE_DETECT_ROW_STEP - 1U) / LINE_DETECT_ROW_STEP)
 
 typedef struct
 {
@@ -24,8 +25,8 @@ typedef struct
 
 static const pure_pursuit_config_t pursuit_cfg = {      //（puresuit基础配置）实车调试需要看情况修改
     .lookahead_m = 0.30f,
-    .cruise_speed_mps = 0.43f,
-    .junction_speed_mps = 0.30f,
+    .cruise_speed_mps = 0.42f,
+    .junction_speed_mps = 0.40f,
     .max_omega_radps = 2.0f,
     .junction_clear_frames = 3U,
 };
@@ -58,12 +59,16 @@ static uint8_t finish_frames;
 static uint8_t frame_copy[MT9V03X_1_H][MT9V03X_1_W];
 #pragma section all restore
 
-static ipm_ground_point_t ground_path[PATH_CAPACITY + 1U];
+static line_point_t exit_points[EXIT_CAPACITY];
+/* 原路径 + 路口中心 + 出口 + 出口外的白线。 */
+static ipm_ground_point_t ground_path[PATH_CAPACITY + 2U + EXIT_CAPACITY];
 static pure_pursuit_state_t pursuit_state; // 路口锁定状态。调路口时看锁了哪个出口，
 static volatile line_follow_setpoint_t setpoint; //最新的底盘指令
 static volatile uint32_t camera_edge;
 static volatile uint32_t camera_frame_tick;
 static uint32_t last_frame_edge;
+static uint32_t last_image_tick;
+static int near_col = -1;
 static uint32_t last_control_tick;
 static uint32_t timeout_ticks;
 static float tick_seconds;
@@ -102,19 +107,14 @@ static uint8_t capture_frame(uint32_t edge, uint32_t *frame_tick)
         !exti_flag_get(MT9V03X_1_VSYNC_PIN) && edge == camera_edge;
 }
 
-static size_t build_ground_path(size_t count, const junction_result_t *junction)
+static size_t build_ground_path(size_t count)
 {
     size_t used = 0U;
     for (size_t i = 0U; i < count; ++i)
     {
-        if (junction->valid && points[i].row <= junction->center.row)
-        {
+        if (ipm_point_to_ground(&points[i], &ground_path[used]) != IPM_OK)
             break;
-        }
-        if (ipm_point_to_ground(&points[i], &ground_path[used]) == IPM_OK)
-        {
-            ++used;
-        }
+        ++used;
     }
     return used;
 }
@@ -122,7 +122,9 @@ static size_t build_ground_path(size_t count, const junction_result_t *junction)
 static pure_pursuit_junction_t build_ground_junction(const junction_result_t *pixels)
 {
     pure_pursuit_junction_t junction = {0};
-    junction.detected = pixels->valid;
+    /* 先用像素出口判断是否分叉，选路时只用通过 IPM 的出口。 */
+    uint8_t mask = pixels->exit_mask;
+    junction.detected = pixels->valid && (mask & (mask - 1U)) != 0U;
     if (!junction.detected)
     {
         return junction;
@@ -146,64 +148,92 @@ static pure_pursuit_junction_t build_ground_junction(const junction_result_t *pi
     return junction;
 }
 
-static uint8_t prepare_route(pure_pursuit_junction_t *junction,
-    size_t line_count, const line_follow_setpoint_t *next)
+/* 一条可走的线按普通弯道处理。默认选路和路线表都要求连续多帧看到分叉。 */
+static uint8_t prepare_route(pure_pursuit_junction_t *junction, size_t line_count)
 {
+    uint8_t use_route = junction_route[0] != 0U;
     uint8_t requested_exit = junction_route[route_index];
 
-    /* 最后一个岔口已通过，再用连续无白线的帧确认终点。 */
-    if (requested_exit == 0U && !junction->detected && line_count == 0U)
+    if (use_route && !requested_exit && !junction_result.valid && line_count == 0U)
     {
         ++finish_frames;
         junction_confirm_frames = 0U;
-        publish_setpoint(next);
         return 0U;
     }
     finish_frames = 0U;
 
-    if (route_step == ROUTE_IDLE)
+    if (!junction->detected)
     {
-        /* 像素出口用于识别分叉，是否可走仍取决于 IPM 后的有效出口。 */
-        uint8_t exits = junction_result.exit_mask;
-        if (!junction->detected || (exits & (exits - 1U)) == 0U)
-        {
-            junction_confirm_frames = 0U;
-            return 1U;
-        }
+        junction_confirm_frames = 0U;
+        return route_step != ROUTE_WAITING_FOR_EXIT;
+    }
 
+    if (pursuit_state.locked_exit == 0U && route_step == ROUTE_IDLE)
+    {
+        if (junction_confirm_frames < LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES)
+            ++junction_confirm_frames;
         if (junction_confirm_frames < LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES)
         {
-            ++junction_confirm_frames;
-            if (junction_confirm_frames < LINE_FOLLOW_JUNCTION_CONFIRM_FRAMES)
-            {
-                return 0U;
-            }
+            /* 只跟到候选路口中心，暂不选支路。 */
+            junction->detected = 0U;
+            return 1U;
         }
-        if (requested_exit == 0U)
+        if (use_route)
         {
-            publish_setpoint(next);
-            return 0U;
+            if (!requested_exit) return 0U;
+            route_step = ROUTE_WAITING_FOR_EXIT;
         }
-
-        /* 单出口早于分叉出现时，允许路线指令替换临时锁定的出口。 */
-        pursuit_state = (pure_pursuit_state_t){0};
-        route_step = ROUTE_WAITING_FOR_EXIT;
     }
 
-    if (route_step == ROUTE_WAITING_FOR_EXIT && !junction->detected)
-    {
-        publish_setpoint(next);
-        return 0U;
-    }
-
-    junction->exit_mask &= requested_exit;
+    if (use_route)
+        junction->exit_mask &= requested_exit;
     return 1U;
+}
+
+/* 先确定本帧的出口，沿该方向延伸路径。遇到无效投影就保留此前的连续部分。 */
+static size_t extend_ground_path(size_t used, pure_pursuit_junction_t *junction)
+{
+    uint8_t selected = pure_pursuit_select_exit(&pursuit_state, junction);
+    if (!selected) return used;
+
+    line_point_t start;
+    int direction;
+    if (selected == PURE_PURSUIT_EXIT_STRAIGHT)
+    {
+        start = junction_result.straight;
+        direction = 0;
+        ground_path[used++] = junction->straight;
+    }
+    else if (selected == PURE_PURSUIT_EXIT_LEFT)
+    {
+        start = junction_result.left;
+        direction = -1;
+        ground_path[used++] = junction->left;
+    }
+    else
+    {
+        start = junction_result.right;
+        direction = 1;
+        ground_path[used++] = junction->right;
+    }
+    junction->path_exit = selected;
+    size_t n = line_trace_exit(frame_copy, start, direction, exit_points, EXIT_CAPACITY);
+    for (size_t i = 0U; i < n; ++i)
+    {
+        if (ipm_point_to_ground(&exit_points[i], &ground_path[used]) != IPM_OK)
+            break;
+        ++used;
+    }
+    return used;
 }
 
 void line_follow_task_init(void)
 {
     uint32_t frequency = IfxStm_getFrequency(&MODULE_STM0);
 
+    near_col = -1;
+    last_frame_edge = 0U;
+    last_image_tick = 0U;
     route_index = 0U;
     route_step = ROUTE_IDLE;
     junction_confirm_frames = 0U;
@@ -235,33 +265,46 @@ void line_follow_task_poll(void)
     {
         return;
     }
-    if (edge - last_frame_edge != 2U)
+    if (edge - last_frame_edge != 2U || next.frame_tick - last_image_tick >= timeout_ticks)
     {
+        near_col = -1;
         pursuit_state.clear_frames = 0U;
         junction_confirm_frames = 0U;
         finish_frames = 0U;
     }
     last_frame_edge = edge;
+    last_image_tick = next.frame_tick;
 
     if (IfxStm_getLower(&MODULE_STM0) - next.frame_tick >= timeout_ticks)
     {
         pursuit_state.clear_frames = 0U;
         junction_confirm_frames = 0U;
         finish_frames = 0U;
+        near_col = -1;
         publish_setpoint(&next);
         return;
     }
 
-    count = line_detect(frame_copy, points, PATH_CAPACITY);
+    count = line_detect_with_hint(frame_copy, points, PATH_CAPACITY, near_col);
+    near_col = -1;
+    int seed = count && points[0].row >= MT9V03X_1_H - 1 - 2 * LINE_DETECT_ROW_STEP
+        ? (int)points[0].col : -1;
     junction_detect(frame_copy);
-    junction = build_ground_junction(&junction_result);
-    if (junction_route[0] != 0U && !prepare_route(&junction, count, &next))
+    /* 分叉前已有完整的入口段，横向路径的行号不一定单调。
+     * 投影中断时只使用有效前缀，不锁定断点之后的出口。 */
+    size_t pixel_count = count;
+    count = build_ground_path(pixel_count);
+    junction = count == pixel_count ? build_ground_junction(&junction_result)
+                                    : (pure_pursuit_junction_t){0};
+    uint8_t approach = junction.detected;
+    if (!prepare_route(&junction, count))
     {
+        pursuit_state.clear_frames = 0U;
+        publish_setpoint(&next);
         return;
     }
 
-    count = build_ground_path(count, &junction_result);
-    if (junction.detected)
+    if (approach)
     {
         if (ipm_point_to_ground(&junction_result.center, &ground_path[count]) != IPM_OK)
         {
@@ -270,6 +313,8 @@ void line_follow_task_poll(void)
             return;
         }
         ++count;
+        if (junction.detected)
+            count = extend_ground_path(count, &junction);
     }
 
     next.status = pure_pursuit_update(&pursuit_state, &pursuit_cfg, ground_path,
@@ -286,6 +331,7 @@ void line_follow_task_poll(void)
         route_step = ROUTE_IDLE;
         junction_confirm_frames = 0U;
     }
+    if (next.status != PURE_PURSUIT_STOP) near_col = seed;
     publish_setpoint(&next);
 }
 

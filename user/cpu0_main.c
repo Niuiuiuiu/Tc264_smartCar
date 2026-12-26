@@ -48,6 +48,10 @@
 #if LINE_FOLLOW_ENABLE
 #include "IfxStm.h"
 #include "IfxStm_reg.h"
+#include "zf_device_wireless_uart.h"
+
+volatile uint8 vofa_uart_status = 2U;  // 2: pending, 0: ready, 1: auto-baud failed
+volatile uint32_t vofa_tx_frames = 0U;
 #endif
 #include "zf_common_interrupt.h"
 extern motor_ctrl_t motor_left;
@@ -70,8 +74,13 @@ int core0_main(void)
     const uint32_t vofa_period_ticks = IfxStm_getFrequency(&MODULE_STM0) / 50U;
     uint32_t last_vofa_tick;
 
-    uart_init(UART_2, 460800, UART2_TX_P10_5, UART2_RX_P10_6);
     line_follow_task_init();
+    vofa_uart_status = wireless_uart_init();
+    if (vofa_uart_status != 0U)
+    {
+        // The driver leaves RTS configured as an output on handshake failure.
+        gpio_init(WIRELESS_UART_RTS_PIN, GPI, GPIO_HIGH, GPI_PULL_UP);
+    }
     pit_ms_init(CCU60_CH0, LINE_FOLLOW_CONTROL_MS);
     last_vofa_tick = IfxStm_getLower(&MODULE_STM0);
 
@@ -93,8 +102,9 @@ int core0_main(void)
             };
             interrupt_global_enable(interrupt_state);
 
-            uart_write_buffer(UART_2, (const uint8 *)data, sizeof(data));
-            uart_write_buffer(UART_2, vofa_tail, sizeof(vofa_tail));
+            uart_write_buffer(WIRELESS_UART_INDEX, (const uint8 *)data, sizeof(data));
+            uart_write_buffer(WIRELESS_UART_INDEX, vofa_tail, sizeof(vofa_tail));
+            ++vofa_tx_frames;
         }
     }
 #else
@@ -119,25 +129,29 @@ int core0_main(void)
         //seekfree_assistant_oscilloscope_data.data[5] = (float)(motor_right.pid.integral * motor_right.pid.ki);
         //seekfree_assistant_oscilloscope_send(&seekfree_assistant_oscilloscope_data); //再用assistent中的发送函数
 
-        // uint32_t interrupt_state = interrupt_global_disable();
-        // const float data[7] = {
-        //     (float)motor_left.info.speed,
-        //     (float)motor_right.info.speed,
-        //     (float)motor_left.info.pwm_output,
-        //     (float)motor_right.info.pwm_output,
-        //     motor_left.pid.ki * motor_left.pid.integral,
-        //     motor_right.pid.ki * motor_right.pid.integral,
-        //     (float)sample_index
-        // };
-        // interrupt_global_enable(interrupt_state);
+        uint32_t interrupt_state = interrupt_global_disable();
+        const float data[] = {
+            (float)motor_left.info.speed,
+            (float)motor_right.info.speed,
+            (float)motor_left.info.pwm_output,
+            (float)motor_right.info.pwm_output,
+            motor_left.pid.ki * motor_left.pid.integral,
+            motor_right.pid.ki * motor_right.pid.integral,
+            (float)sample_index,
+            motor_left.target_speed,
+            motor_right.target_speed,
+            motor_left.feedforward,   // I9
+            motor_left.integral_alpha // I10
+        };
+        interrupt_global_enable(interrupt_state);
 
-        // uart_write_buffer(UART_2, (const uint8 *)data, sizeof(data));
-        // uart_write_buffer(UART_2, tail, sizeof(tail));
+        uart_write_buffer(UART_2, (const uint8 *)data, sizeof(data));
+        uart_write_buffer(UART_2, tail, sizeof(tail));
 
-        if(mt9v03x_finish_flag_1){
-           mt9v03x_finish_flag_1 = 0;
-           seekfree_assistant_camera_send(); //发送摄像头数据
-       }
+    //     if(mt9v03x_finish_flag_1){
+    //        mt9v03x_finish_flag_1 = 0;
+    //        seekfree_assistant_camera_send(); //发送摄像头数据
+    //    }
         system_delay_ms(10); // 延时10ms
         // 此处编写需要循环执行的代码
 

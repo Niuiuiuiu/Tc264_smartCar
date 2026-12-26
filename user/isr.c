@@ -56,20 +56,29 @@ IFX_INTERRUPT(cc60_pit_ch0_isr, 0, CCU6_0_CH0_ISR_PRIORITY)
 #if LINE_FOLLOW_ENABLE
     line_follow_task_control_tick();
 #else
-    static uint16_t pwm_counter = 1000U;
-    if(sample_index != 0U && sample_index % 100 == 0 && pwm_counter >500U){
-        pwm_counter -=100U;
-    }
-    // motor_ctrl(&motor_left, 133.0f, 0.01f);   // 左电机速度环控制
+    // static float target_speed = 130.0f;
+
+    // // 每隔2秒降低10个计数
+    // if (sample_index != 0U && sample_index % 200U == 0U
+    //     && target_speed > 80.0f)
+    // {
+    //     target_speed -= 10.0f;
+    // }
+
+    motor_ctrl(&motor_left, 140, 0.01f);
+    motor_ctrl(&motor_right, -140, 0.01f);
+
+    ++sample_index;
+
     // drv_motor_get_encoder(&motor_left.info);
     // drv_motor_get_encoder(&motor_right.info);
-    // drv_motor_set_duty(&motor_left.info, pwm_counter);
-    // drv_motor_set_duty(&motor_right.info, pwm_counter);
-    // motor_ctrl(&motor_right, -133.0f, 0.01f);  // 右电机速度环控制
-    ++sample_index;
-    
-    // chassis_ctrl(0.45f, 0.0f, 0.01f);
-    //printf("left encode: %d, right encode: %d\n", motor_left.info.encode, motor_right.info.encode);
+
+    // drv_motor_set_duty(&motor_left.info, 1000U);
+    // drv_motor_set_duty(&motor_right.info, 1000U);
+
+    // motor_left.info.speed = -motor_left.info.encode;
+    // motor_right.info.speed = -motor_right.info.encode;
+
 #endif
 }
 

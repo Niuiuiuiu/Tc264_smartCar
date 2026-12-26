@@ -5,7 +5,7 @@
 
 /** 0 为串口图传，1 为单摄循迹。 */
 #ifndef LINE_FOLLOW_ENABLE
-#define LINE_FOLLOW_ENABLE 0
+#define LINE_FOLLOW_ENABLE 1
 #endif
 
 #define LINE_FOLLOW_CONTROL_MS 10U

@@ -28,11 +28,10 @@ extern line_point_t points[MT9V03X_1_H / LINE_DETECT_ROW_STEP]; // ¼ÇÂ¼Ã¿ĞĞµÄ°×Ï
 extern junction_result_t junction_result; //¼ÇÂ¼Â·¿ÚĞÅÏ¢
 
 /**
- * @brief ´ÓÍ¼Ïñµ×²¿ÏòÉÏ°´¹Ì¶¨ĞĞ¾àºáÉ¨£¬ÌáÈ¡°×ÏßÖĞĞÄµã¡£
- * @details Ã¿¸öÉ¨ÃèĞĞ×î¶àÊä³öÒ»¸öÖĞµã£¬Ñ¡Ôñ×î¿¿½üÉÏÒ»ÓĞĞ§ÖĞµãµÄ°×¶Î¡£
+ * @brief ´Ó½ü¶Ë¿ªÊ¼¸ú×ÙÏàÁ¬µÄ°×Ïß£¬¼±ÍäÊ±ÇĞ»»ÖÁÖğÁĞËÑË÷¡£
+ * @details °´Â·¾¶Ë³Ğò²ÉÑù¡£Óö¶ÏÏß»ò¶à¸ö³ö¿ÚÊ±½áÊøÆÕÍ¨Â·¾¶¡£
  *          Ê×´ÎÑ¡ÏßÒÔÍ¼ÏñÖĞĞÄÁĞÎª²Î¿¼¡£
  * @param[in] image ÉãÏñÍ·»Ò¶ÈÍ¼Ïñ¡£
- * @param[in] gray_threshold »Ò¶ÈãĞÖµ£¬ÏñËØÖµ´óÓÚ´ËÖµÊ±ÊÓÎª°×É«¡£
  * @param[out] points ÖĞĞÄµã»º³åÇø£¬°´´Ó½üµ½Ô¶µÄË³ĞòĞ´Èë¡£
  * @param[in] capacity points »º³åÇø¿ÉÈİÄÉµÄµãÊı¡£
  * @return Êµ¼ÊĞ´ÈëµÄµãÊı£¬Î´¼ì³öÊ±·µ»Ø 0¡£
@@ -40,18 +39,27 @@ extern junction_result_t junction_result; //¼ÇÂ¼Â·¿ÚĞÅÏ¢
 size_t line_detect(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],line_point_t *points,size_t capacity);
 
 /**
- * @brief Î§ÈÆºòÑ¡µãÉ¨Ãè¾ØĞÎ¿òµÄ×ó¡¢ÉÏ¡¢ÓÒÈı±ß£¬¼ì²â³ö¿Ú¡£
+ * @brief ´ø½ü¶Ë²Î¿¼ÁĞµÄÑ­¼£¡£hint ÎªÉÏÒ»Ö¡½ü¶ËÁĞ£¬¸ºÊı½ûÓÃ²Î¿¼¡£
+ */
+size_t line_detect_with_hint(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],
+    line_point_t *out, size_t capacity, int hint);
+
+/**
+ * @brief ·¢²¼Í¬Ö¡×·×ÙÊ±ÒÑÑéÖ¤µÄ·Ö²æ³ö¿Ú£¬µ¥³ö¿ÚÓÉÆÕÍ¨Â·¾¶´¦Àí¡£
  * @details ½«¼ì²âµ½µÄ³ö¿Ú¼°ÆäÏñËØ×ø±ê¼ÇÂ¼µ½ junction_result¡£
  * @pre ÏÈÓÃÍ¬Ò»Ö¡Í¼Ïñµ÷ÓÃ line_detect()¡£
  * @param[in] image ÉãÏñÍ·»Ò¶ÈÍ¼Ïñ¡£
- * @retval 1 ÖÁÉÙ¼ì²âµ½Ò»¸ö³ö¿Ú¡£
- * @retval 0 ÎŞºòÑ¡µã¡¢¾ØĞÎ¿ò³¬³öÍ¼Ïñ·¶Î§£¬»òÎ´¼ì²âµ½³ö¿Ú¡£
+ * @retval 1 ÓĞ¶à¸öÁ¬Ğø³ö¿Ú¡£
+ * @retval 0 Ã»ÓĞÈ·ÈÏ·Ö²æ¡£
  */
 uint8_t junction_detect(uint8_t image[MT9V03X_1_H][MT9V03X_1_W]);
 
-
-
-
-
+/**
+ * @brief ´Ó³ö¿ÚÍâ²àÖğÏñËØ¸ú×ÙÏàÁ¬µÄ°×Ïß£¬°´É¨Ãè¼ä¾àÊä³öÖĞĞÄµã£¬²»ÖØ¸´³ö¿Ú¡£
+ * @param[in] direction ×ó×ªÎª -1£¬Ö±ĞĞÎª 0£¬ÓÒ×ªÎª 1¡£
+ * @return Ğ´Èë out µÄµãÊı£¬ÔÊĞí³ö¿Ú¸½½üµÄ½»²æ°×´ø£¬Àë¿ªºóÓö¶ÏÏß¡¢¹ı¿í»ò±ß½ç¼´½áÊø¡£
+ */
+size_t line_trace_exit(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],
+    line_point_t start, int direction, line_point_t *out, size_t capacity);
 
 #endif /* _LINE_DETECT_H */

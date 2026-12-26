@@ -42,12 +42,17 @@ typedef struct
 /** @brief 当前帧的路口检测结果及出口地面坐标。 */
 typedef struct
 {
-    uint8_t detected;            /**< 非 0 表示检测到路口，即使所有出口点都未通过 IPM 转换。 */
+    uint8_t detected;            /**< 非 0 表示已确认需要选路的岔口。 */
     uint8_t exit_mask;           /**< 只置位 IPM 转换成功的出口。 */
     ipm_ground_point_t left;     /**< 左转出口地面点，由 PURE_PURSUIT_EXIT_LEFT 位指示有效。 */
     ipm_ground_point_t straight; /**< 直行出口地面点，由 PURE_PURSUIT_EXIT_STRAIGHT 位指示有效。 */
     ipm_ground_point_t right;    /**< 右转出口地面点，由 PURE_PURSUIT_EXIT_RIGHT 位指示有效。 */
+    uint8_t path_exit;           /**< 路径已包含的出口位，0 表示路径仅到路口中心。 */
 } pure_pursuit_junction_t;
+
+/** @brief 沿用锁定方向，未锁定时按直、左、右选路。不可用返回 0，不修改状态。 */
+uint8_t pure_pursuit_select_exit(const pure_pursuit_state_t *state,
+    const pure_pursuit_junction_t *junction);
 
 /** @brief 发给底盘的目标车速和角速度。 */
 typedef struct
@@ -67,22 +72,22 @@ typedef enum
 /**
  * @brief 根据一帧新图像对应的路径点更新循迹指令。
  * @details 沿路径由近到远查找前视目标。相邻有效点跨越前视圆时取线段与圆的交点。
- *          遇到圆上或圆外的有效点且无法插值时，直接取该点。路径全部在圆内时取最后一个有效点，
+ *          遇到圆上或圆外的有效点且无法插值时，直接取该点。遇无效点截断，圆内取最远有效点，
  *          并按目标距离与前视半径的比值降低车速。目标点 (x, y) 对应的曲率为 @c 2*y/(x*x+y*y)，
  *          再按角速度上限降低车速，最后用线速度乘曲率得到角速度。
  *          检测到路口时按直行、左转、右转的优先级锁定一个可用出口，
- *          并将出口点接到路径末尾。锁定期间若该出口丢失则停车。
- *          路口消失后，连续收到足够帧可循迹的路径才解除锁定并恢复巡航。
+ *          路径中尚未包含出口时补上出口点。路口内丢失已锁定的出口则停车。
+ *          路口消失后继续沿有效路径循迹，连续确认后解除锁定。
  *
  * @param[in,out] state 跨帧状态，首次调用前清零，后续帧沿用同一个对象。
  * @param[in] config 循迹参数，不能为 NULL。
- * @param[in] path 由近到远排列的 IPM 地面点。遇到路口时以路口中心为终点。
+ * @param[in] path 由近到远排列的 IPM 地面点。可延伸至所选出口之后，此时须设置 path_exit。
  *                 count 为 0 时可传 NULL。
  * @param[in] count path 中的点数。
  * @param[in] junction 当前帧的路口数据。传 NULL 或 detected 为 0 表示未检测到路口。
  * @param[out] command 底盘目标指令。返回 PURE_PURSUIT_STOP 时，非 NULL 的输出会被清零。
  *
- * @retval PURE_PURSUIT_STOP 参数无效、找不到可用目标、锁定的出口不可用或正在等待解除锁定。
+ * @retval PURE_PURSUIT_STOP 参数无效、找不到可用目标、锁定的出口不可用或与路径不符。
  * @retval PURE_PURSUIT_TRACK 已生成普通路段的循迹指令。
  * @retval PURE_PURSUIT_JUNCTION 已生成跟踪所选路口出口的指令。
  */

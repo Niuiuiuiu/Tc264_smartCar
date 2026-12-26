@@ -79,6 +79,10 @@ float lib_pid_calc(lib_pid_t *pid, float target, float measure, float dt);
 float lib_pid_ff_calc(lib_pid_t *pid, float target, float measure,
                       float ff_g, float ff_y, float dt);
 
+/** Scale only the integral increment by alpha in [0,1]. */
+float lib_pid_ff_calc_scaled(lib_pid_t *pid, float target, float measure,
+                             float ff_g, float ff_y, float dt, float alpha);
+
 /**
  * @brief  计算位置环 PID 输出，微分项使用实测速度并经过低通滤波。
  * @param  pid     PID 状态。

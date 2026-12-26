@@ -6,41 +6,69 @@
 #include <math.h>
 #include <stdlib.h>
 
-#define FFRUN_LEFT 650 //转起来后保留的基础pwm（不存方向）
+#define FFRUN_LEFT 570 //转起来后保留的基础pwm（不存方向）
 #define FFRUN_RIGHT 550
 #define FF_START_LEFT 1300 //静止时的前馈总量（不存方向）
 #define FF_START_RIGHT 1070
-#define V_FADE 60 //额外补偿完全去掉时的轮速
+#define V_FADE 60.0f
+#define V_COMPENSATE 120.0f
+#define LEFT_FF_SLOPE 3.0f
+#ifndef LEFT_VARIABLE_I
+#define LEFT_VARIABLE_I 0U   // 第一轮只测前馈，第二轮改为 1U
+#endif
+#define LEFT_KP 1.6f         // 确认稳定后再依次试 1.4、1.6、1.8
 
 motor_ctrl_t motor_left;
 motor_ctrl_t motor_right;
 
-//AI给了一版参数 左轮 Kp=1.2、Ki=2.0，右轮 Kp=0.9、Ki=2.3。左轮 +750、右轮 -550 的固定前馈。
-//我自己的参数，左轮 Kp=3.0、Ki=4.0，右轮 Kp=3.0、Ki=3.5。
 void motor_ctrl_init(void){            //阻力较大电机以i项驱动为主 p太大速度曲线尖刺太大
     drv_motor_init(&motor_left.info,MOTOR_LEFT_PWM,MOTOR_LEFT_DIR,LEFT,MOTOR_LEFT_ENCODER_TIM,
         MOTOR_LEFT_ENCODER_CH1,MOTOR_LEFT_ENCODER_CH2);
-    lib_pid_init(&motor_left.pid, 1.2f, 2.0f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
+    lib_pid_init(&motor_left.pid, LEFT_KP, 2.0f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
                                         -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
     motor_left.ff_run = FFRUN_LEFT;
     motor_left.ff_start = FF_START_LEFT;
+    motor_left.ff_slope = LEFT_FF_SLOPE;
+    motor_left.variable_i = LEFT_VARIABLE_I;
+    motor_left.feedforward = 0.0f;
+    motor_left.integral_alpha = 1.0f;
     drv_motor_init(&motor_right.info,MOTOR_RIGHT_PWM,MOTOR_RIGHT_DIR,RIGHT,MOTOR_RIGHT_ENCODER_TIM,
         MOTOR_RIGHT_ENCODER_CH1,MOTOR_RIGHT_ENCODER_CH2);
-    lib_pid_init(&motor_right.pid, 0.9f, 2.3f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
+    lib_pid_init(&motor_right.pid, 0.9f, 1.8f, 0.0f,1.0f, 0.0f, (float)PWM_DUTY_MAX, 0.0f,
                                         -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
     motor_right.ff_run = FFRUN_RIGHT;
     motor_right.ff_start = FF_START_RIGHT;
+    motor_right.ff_slope = 0.0f;
+    motor_right.variable_i = 0U;
+    motor_right.feedforward = 0.0f;
+    motor_right.integral_alpha = 1.0f;
 }
 
 /** 动态前馈计算函数 */
 static float motor_calc_speed_feedforward(motor_ctrl_t *motor){
     if(motor->target_speed == 0.0f){return 0.0f;}
-    float ff_run = motor->ff_run;
-    float ff_start = motor->ff_start;
-    float speed_ratio = fabsf(motor->info.speed) / V_FADE;
-    float abs_feedforward = ff_run + (ff_start - ff_run) * lib_clamp(1.0f - speed_ratio, 0.0f, 1.0f);
-    return motor->target_speed > 0.0f ? abs_feedforward : -abs_feedforward;
+    float speed = fabsf((float)motor->info.speed);
+    float end = fminf(V_COMPENSATE, 0.85f * fabsf(motor->target_speed));
+    float ff = motor->ff_run;
+    if (speed < V_FADE)
+    {
+        // 低目标速度和零斜率均保留原启动曲线。
+        float mid = ff + motor->ff_slope * fmaxf(0.0f, end - V_FADE);
+        ff = mid + (motor->ff_start - mid) * (1.0f - speed / V_FADE);
+    }
+    else if (speed < end)
+    {
+        ff += motor->ff_slope * (end - speed);
+    }
+    return motor->target_speed > 0.0f ? ff : -ff;
+}
 
+static float motor_integral_alpha(const motor_ctrl_t *motor)
+{
+    float error = motor->target_speed - (float)motor->info.speed;
+    // 误差反向时允许积分全速回落。
+    if (!motor->variable_i || error * motor->pid.integral < 0.0f) return 1.0f;
+    return 1.0f - 0.75f * lib_clamp((fabsf(error) - 20.0f) / 60.0f, 0.0f, 1.0f);
 }
 
 void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
@@ -63,9 +91,10 @@ void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
     motor->info.speed = (int16_t)speed;
 
     motor->target_speed = target_speed;
-    const float ff_g = motor_calc_speed_feedforward(motor);
-    pwm = lib_pid_ff_calc(&motor->pid, target_speed, (float)motor->info.speed,
-        ff_g, 0.0f, dt);
+    motor->feedforward = motor_calc_speed_feedforward(motor);
+    motor->integral_alpha = motor_integral_alpha(motor);
+    pwm = lib_pid_ff_calc_scaled(&motor->pid, target_speed, (float)motor->info.speed,
+        motor->feedforward, 0.0f, dt, motor->integral_alpha);
     if (!isfinite(pwm)) {
         lib_pid_reset(&motor->pid);
         drv_motor_set_duty(&motor->info, 0U);
