@@ -16,5 +16,7 @@ __pycache__/
 # Local VS Code debug config (machine-specific absolute paths)
 .vscode/launch.json
 
-# Local AI session workspace / generated notes (never track)
-sessions/
+# Keep session outputs local except for CSV data
+sessions/**
+!sessions/**/
+!sessions/**/*.[cC][sS][vV]
