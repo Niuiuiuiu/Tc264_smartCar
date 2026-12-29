@@ -5,6 +5,9 @@
 
 #define M_PI 3.14159265358979323846f
 
+#define CHASSIS_INNER_WHEEL_STOP_COUNT 40.0f // 10 ms内侧轮置零阈值
+#define CHASSIS_OUTER_WHEEL_MIN_COUNT 60.0f // 10 ms外侧轮最低目标计数
+
 extern motor_ctrl_t motor_left , motor_right;
 
 
@@ -48,6 +51,22 @@ void chassis_ctrl(float target_vel,float target_omega, float dt){
 
         target_count_left  *= scale;
         target_count_right *= scale;
+    }
+
+    /* 急弯时将难以稳定执行的内侧轮低速目标置零，仍由速度环闭环控制。
+     * 阈值按10 ms计数定义，随控制周期等比例换算。 */
+    float inner_stop_count = CHASSIS_INNER_WHEEL_STOP_COUNT * (dt / 0.01f);
+    float outer_min_count = CHASSIS_OUTER_WHEEL_MIN_COUNT * (dt / 0.01f);
+    if (dt > 0.0f && target_count_left >= 0.0f && target_count_right >= 0.0f)
+    {
+        if (target_count_left < inner_stop_count && target_count_right >= outer_min_count)
+        {
+            target_count_left = 0.0f;
+        }
+        else if (target_count_right < inner_stop_count && target_count_left >= outer_min_count)
+        {
+            target_count_right = 0.0f;
+        }
     }
 
     motor_ctrl(&motor_left, target_count_left, dt);
