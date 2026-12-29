@@ -2,6 +2,10 @@
 #include <math.h>
 
 #define PP_MIN_DISTANCE_SQ (1e-6f)
+#define PURE_PURSUIT_MIN_SPEED_MPS 0.25f
+#define PP_TURN_NEAR_M 0.15f
+#define PP_TURN_TAIL_SHIFT_M 0.04f
+#define PP_TURN_TAIL_SIDE_M 0.015f
 
 static float distance_sq(ipm_ground_point_t point)
 {
@@ -72,9 +76,10 @@ static ipm_ground_point_t circle_crossing(ipm_ground_point_t a,
 
 /* 路径未到达前视圆时，以连续路径上最远的有效点为目标。 */
 static int find_target(const ipm_ground_point_t *path, size_t count,
-    const ipm_ground_point_t *exit, float radius_sq, ipm_ground_point_t *out)
+    const ipm_ground_point_t *exit, float radius_sq, int turn_hint, ipm_ground_point_t *out)
 {
     size_t i;
+    size_t farthest_index = 0U;
     int found = 0;
     float farthest = 0.0f;
     ipm_ground_point_t previous = {0.0f, 0.0f};
@@ -93,10 +98,27 @@ static int find_target(const ipm_ground_point_t *path, size_t count,
         if (dist >= farthest)
         {
             farthest = dist;
+            farthest_index = i;
             *out = point;
         }
         previous = point;
         found = 1;
+    }
+    /* On a tight bend the end of the path can be closer to the car than
+     * the corner itself. Use the connected outgoing segment when its
+     * lateral direction agrees with the recent turn. */
+    if (found && turn_hint && exit == NULL && i >= 4U &&
+        farthest <= PP_TURN_NEAR_M * PP_TURN_NEAR_M &&
+        farthest_index + 3U < i && out->y * turn_hint <= 0.0f)
+    {
+        ipm_ground_point_t tail = path[i - 1U];
+        if ((tail.y - out->y) * turn_hint >= PP_TURN_TAIL_SHIFT_M &&
+            tail.y * turn_hint >= PP_TURN_TAIL_SIDE_M &&
+            path[i - 2U].y * turn_hint > 0.0f &&
+            path[i - 3U].y * turn_hint > 0.0f &&
+            (tail.y - path[i - 3U].y) * turn_hint >= 0.01f &&
+            distance_sq(tail) >= 0.49f * farthest)
+            *out = tail;
     }
     return found;
 }
@@ -141,7 +163,8 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
 
     state->failure = PP_FAILURE_TARGET;
     radius_sq = config->lookahead_m * config->lookahead_m;
-    if (!find_target(path, count, exit, radius_sq, &target))
+    int turn_hint = (!selected && !state->locked_exit) ? state->turn_hint : 0;
+    if (!find_target(path, count, exit, radius_sq, turn_hint, &target))
     {
         state->clear_frames = 0U;
         return PURE_PURSUIT_STOP;
@@ -165,7 +188,20 @@ pure_pursuit_status_t pure_pursuit_update(pure_pursuit_state_t *state,
     /* IPM 坐标系中，x 向前为正，y 向左为正，曲率 kappa = 2*y / (x*x + y*y)。 */
     curvature = 2.0f * target.y / target_dist_sq;
     speed = selected ? config->junction_speed_mps : config->cruise_speed_mps;
-    if (target_dist_sq < radius_sq) speed *= sqrtf(target_dist_sq / radius_sq);
+    if (target_dist_sq < radius_sq)
+    {
+        float base_speed = speed;
+        speed *= sqrtf(target_dist_sq / radius_sq);
+
+        /* 有足够连续有效路径点时，限制短前视引起的过度减速。
+         * 最低速度不超过当前基准速度，后续仍按角速度上限减速。 */
+        if (count >= 4U &&
+            usable_point(path[0]) && usable_point(path[1]) &&
+            usable_point(path[2]) && usable_point(path[3]))
+        {
+            speed = fmaxf(speed, fminf(base_speed, PURE_PURSUIT_MIN_SPEED_MPS));
+        }
+    }
     if (curvature != 0.0f) speed = fminf(speed, config->max_omega_radps / fabsf(curvature));
     command->aim_x = target.x;
     command->aim_y = target.y;

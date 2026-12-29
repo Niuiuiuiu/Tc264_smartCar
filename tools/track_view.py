@@ -16,7 +16,7 @@ REASONS = ("RUN", "NO LINE", "IPM", "NO TARGET", "EXIT LOST", "ROUTE",
            "CAM TIMEOUT", "CTRL TIMEOUT", "FINISH", "INVALID", "CAM INIT")
 
 
-CAUSES = ("OK", "NO LINE", "SHORT", "NEAR", "REVERSE", "VERIFY", "EXPIRED", "JUMP RESEARCH", "JUMP HOLD", "JUMP EXPIRED")
+CAUSES = ("OK", "NO LINE", "SHORT", "NEAR", "REVERSE", "VERIFY", "EXPIRED", "JUMP RESEARCH", "JUMP HOLD", "JUMP EXPIRED", "TURN HOLD", "TURN EXPIRED")
 
 
 def decode(packet):
@@ -127,7 +127,7 @@ def draw(frame, title, stats):
              f"Junction          {d[15]:.3f} m", f"Exit lost         {d[16]:.0f}",
              "Orange: live   Cyan: memory",
              ("MEMORY" if used else ("STOP" if d[9] else "LIVE")) + "   " + CAUSES[cause],
-             f"Memory {count} pts   {age} ms"]
+             (f"Turn check {age} ms" if cause in (10, 11) else f"Memory {count} pts   {age} ms")]
     for i, line in enumerate(lines):
         label(786, 80+i*35, line)
     label(16, 555, stats)

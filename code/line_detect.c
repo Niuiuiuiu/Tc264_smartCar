@@ -21,6 +21,12 @@ typedef uint8_t (*gray_image_t)[MT9V03X_1_W];
 typedef struct { int lo, hi; } span_t;
 static junction_result_t candidate;
 static uint16_t wide_rejects;
+static uint8_t locked_exit;
+
+void line_detect_set_locked_exit(uint8_t exit_mask)
+{
+    locked_exit = exit_mask;
+}
 
 uint16_t line_detect_wide_rejects(void)
 {
@@ -79,6 +85,7 @@ static int continues_up(gray_image_t image, int row, span_t s)
     return 1;
 }
 
+static junction_result_t inspect_turn_slope(gray_image_t image, line_point_t center, int slope);
 static junction_result_t inspect_turn(gray_image_t image, line_point_t center);
 
 /* 仅第一次允许全行寻找入口。历史参考只影响近端相近候选的排序。 */
@@ -116,7 +123,7 @@ static int seed_line(gray_image_t image, span_t *seed, int hint, int radius)
 }
 
 /* 从入口逐像素走到检测框，不能直接使用框边上不相连的白线。 */
-static int probe_exit(gray_image_t image, line_point_t center, int direction, line_point_t *exit)
+static int probe_exit_slope(gray_image_t image, line_point_t center, int direction, int slope, line_point_t *exit)
 {
     int side = direction != 0;
     int along = side ? center.col : center.row;
@@ -127,17 +134,18 @@ static int probe_exit(gray_image_t image, line_point_t center, int direction, li
     for (int i = 1; ; ++i)
     {
         along += side ? direction : -1;
-        if (!next_span(image, side, along, s, origin, &s)) return 0;
-        if (s.hi < origin - drift || s.lo > origin + drift) return 0;
+        int ref = side ? origin : limit(origin + slope * i / LINE_DETECT_ROW_STEP, 0, MT9V03X_1_W - 1);
+        if (!next_span(image, side, along, s, ref, &s)) return 0;
+        if (s.hi < ref - drift || s.lo > ref + drift) return 0;
         int wide = span_width(s) > LINE_DETECT_MAX_WIDTH_PX;
-        if (s.lo < origin - drift) s.lo = origin - drift;
-        if (s.hi > origin + drift) s.hi = origin + drift;
+        if (s.lo < ref - drift) s.lo = ref - drift;
+        if (s.hi > ref + drift) s.hi = ref + drift;
         if (i < steps) continue;
         if (!wide) break;
-        /* 十字口的横带可能盖住检测框上沿，沿入口窄区继续找直行出口。 */
+        /* 十字口的横带可能盖住检测框上沿，沿入口斜率预测窄区继续找直行出口。 */
         if (side || i >= steps + JUNCTION_BOX_HALF_HEIGHT_PX ||
-            !trace_white(image, side, along, origin)) return 0;
-        s.lo = s.hi = origin;
+            !trace_white(image, side, along, ref)) return 0;
+        s.lo = s.hi = ref;
     }
     int across = midpoint(s);
     exit->col = (uint16_t)(side ? along : across);
@@ -150,23 +158,35 @@ static int probe_exit(gray_image_t image, line_point_t center, int direction, li
     return abs((side ? end.col : end.row) - along) >= EXIT_VERIFY_PX;
 }
 
-static junction_result_t inspect_turn(gray_image_t image, line_point_t center)
+static int probe_exit(gray_image_t image, line_point_t center, int direction, line_point_t *exit)
+{
+    return probe_exit_slope(image, center, direction, 0, exit);
+}
+
+static junction_result_t inspect_turn_slope(gray_image_t image, line_point_t center, int slope)
 {
     junction_result_t j = {0};
     j.center = center;
     if (probe_exit(image, center, -1, &j.left)) j.exit_mask |= 1U;
-    if (probe_exit(image, center, 0, &j.straight)) j.exit_mask |= 2U;
+    if (probe_exit_slope(image, center, 0, slope, &j.straight)) j.exit_mask |= 2U;
     if (probe_exit(image, center, 1, &j.right)) j.exit_mask |= 4U;
-    /* 同一条斜线可能同时经过框的上边和侧边。 */
+    /* 同一条斜线可能同时经过框的上边和侧边；若入口本身同向倾斜，优先保留直行出口。 */
     if (j.exit_mask & 2U)
     {
         if ((j.exit_mask & 1U) && j.straight.col - j.left.col < 10 &&
-            j.left.row - j.straight.row < 8) j.exit_mask &= ~2U;
+            j.left.row - j.straight.row < 8)
+            j.exit_mask &= slope <= -2 ? ~1U : ~2U;
         if ((j.exit_mask & 4U) && j.right.col - j.straight.col < 10 &&
-            j.right.row - j.straight.row < 8) j.exit_mask &= ~2U;
+            j.right.row - j.straight.row < 8)
+            j.exit_mask &= slope >= 2 ? ~4U : ~2U;
     }
     j.valid = j.exit_mask != 0U;
     return j;
+}
+
+static junction_result_t inspect_turn(gray_image_t image, line_point_t center)
+{
+    return inspect_turn_slope(image, center, 0);
 }
 
 static size_t detect_entry(gray_image_t image, line_point_t *out, size_t capacity, int hint, int radius)
@@ -196,7 +216,14 @@ static size_t detect_entry(gray_image_t image, line_point_t *out, size_t capacit
             int cx = limit(predict, span.lo, span.hi);
             if (abs(cx - x) > LINE_SEARCH_RADIUS_PX) break;
             line_point_t center = {(uint16_t)cx, (uint16_t)y};
-            junction_result_t j = inspect_turn(image, center);
+            int entry_slope = shift;
+            if (out[0].row > y)
+            {
+                int dy = (int)out[0].row - y;
+                entry_slope = limit((cx - (int)out[0].col) * LINE_DETECT_ROW_STEP / dy,
+                    -LINE_PREDICT_MAX_SHIFT_PX, LINE_PREDICT_MAX_SHIFT_PX);
+            }
+            junction_result_t j = inspect_turn_slope(image, center, entry_slope);
             if (j.exit_mask & (j.exit_mask - 1U))
             {
                 candidate = j;
@@ -204,6 +231,12 @@ static size_t detect_entry(gray_image_t image, line_point_t *out, size_t capacit
             }
             if (j.exit_mask == 1U || j.exit_mask == 4U)
             {
+                /* 已锁定路口出口时，禁止沿冲突的单侧支路展开成普通弯道。 */
+                if (locked_exit && j.exit_mask != locked_exit)
+                {
+                    candidate = j;
+                    break;
+                }
                 int dir = j.exit_mask == 1U ? -1 : 1;
                 line_point_t start = dir < 0 ? j.left : j.right;
                 out[used++] = center;
@@ -238,6 +271,37 @@ static size_t detect_entry(gray_image_t image, line_point_t *out, size_t capacit
         out[used++] = (line_point_t){(uint16_t)x, (uint16_t)y};
     }
     return used;
+}
+
+/* ??????????????????????????????????? */
+size_t line_detect_horizontal(gray_image_t image, line_point_t *out,
+    size_t capacity, int hint, int direction)
+{
+    if (!image || !out || capacity < 3U || (direction != -1 && direction != 1))
+        return 0U;
+    int anchor = hint >= 0 && hint < MT9V03X_1_W ? hint : MT9V03X_1_W / 2;
+    for (int row = MT9V03X_1_H - 1; row >= MT9V03X_1_H / 2; row -= LINE_DETECT_ROW_STEP)
+    {
+        for (int x = 0; x < MT9V03X_1_W; )
+        {
+            if (!trace_white(image, 0, row, x)) { ++x; continue; }
+            span_t s = {x, x};
+            while (++x < MT9V03X_1_W && trace_white(image, 0, row, x)) ++s.hi;
+            if (span_width(s) <= 2 * LINE_DETECT_MAX_WIDTH_PX ||
+                abs(limit(anchor, s.lo, s.hi) - anchor) > LINE_SEARCH_RADIUS_PX)
+                continue;
+            line_point_t center = {(uint16_t)limit(anchor, s.lo, s.hi), (uint16_t)row};
+            line_point_t exit;
+            if (!probe_exit(image, center, direction, &exit)) continue;
+            out[0] = center;
+            out[1] = exit;
+            size_t n = 2U + line_trace_exit(image, exit, direction, out + 2, capacity - 2U);
+            if (n < 4U) continue;
+            candidate = (junction_result_t){0};
+            return n;
+        }
+    }
+    return 0U;
 }
 
 size_t line_detect_with_hint(gray_image_t image, line_point_t *out, size_t capacity, int hint)

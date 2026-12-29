@@ -3,6 +3,7 @@
 #if LINE_FOLLOW_ENABLE
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "IfxStm.h"
 #include "IfxStm_reg.h"
 #include "chassis.h"
@@ -22,6 +23,10 @@ extern motor_ctrl_t motor_left, motor_right;
 #define EXIT_GRACE_FRAMES 2U
 #define EXIT_RESELECT_FRAMES 6U
 #define EXIT_STABLE_FRAMES 3U
+#define STRAIGHT_CLEAR_FRAMES 12U
+#define STRAIGHT_RESELECT_FRAMES 12U
+#define STRAIGHT_ALTERNATE_STABLE_FRAMES 6U
+#define STRAIGHT_COMMAND_HOLD_MS 300U
 #define PATH_CAPACITY (sizeof(points) / sizeof(points[0]))
 #define EXIT_CAPACITY ((MT9V03X_1_W + LINE_DETECT_ROW_STEP - 1U) / LINE_DETECT_ROW_STEP)
 
@@ -77,6 +82,7 @@ static uint8_t junction_confirm_frames;
 static uint8_t straight_frames;
 static uint16_t exit_lost_frames;
 static uint8_t alternate_exit, alternate_frames;
+static uint8_t conflict_exit_frames;
 
 static void reset_exit_watch(void)
 {
@@ -112,6 +118,75 @@ static uint8_t jump_active;
 static uint32_t jump_start, jump_hold_ticks, jump_limit_ticks;
 static pure_pursuit_command_t jump_command;
 #endif
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+static uint8_t turn_confirm_frames, turn_hold_frames;
+static int turn_memory_dir;
+static uint32_t turn_memory_tick;
+static uint32_t turn_start_tick;
+static pure_pursuit_command_t turn_candidate;
+
+static void reset_short_turn(void)
+{
+    turn_confirm_frames = turn_hold_frames = 0U;
+}
+
+/* 短路径突然反转时，先确认新目标和远端路径的方向。 */
+static uint8_t filter_short_turn(pure_pursuit_command_t *command,
+    const pure_pursuit_command_t *previous, const ipm_ground_point_t *path, size_t count)
+{
+    float distance_sq = command->aim_x * command->aim_x + command->aim_y * command->aim_y;
+    /* A longer path can still contain a close target pointing against its
+     * outgoing segment. Check geometry before bypassing reversal protection. */
+    int tail_conflict = turn_memory_dir && count >= 3U &&
+        command->target_omega * turn_memory_dir > 0.0f &&
+        path[count - 1U].y * turn_memory_dir < -0.02f;
+    if ((count > LINE_TURN_SHORT_POINTS && !tail_conflict) ||
+        distance_sq > LINE_TURN_NEAR_M * LINE_TURN_NEAR_M ||
+        fabsf(previous->target_omega) < LINE_TURN_PREVIOUS_OMEGA ||
+        command->target_omega * previous->target_omega >= 0.0f)
+    {
+        reset_short_turn();
+        return 0U;
+    }
+
+    /* 候选目标和路径远端必须支持同一转向方向，并连续稳定出现。 */
+    if (count >= 3U &&
+        path[count - 1U].y * command->target_omega > 0.0f)
+    {
+        float dx = command->aim_x - turn_candidate.aim_x;
+        float dy = command->aim_y - turn_candidate.aim_y;
+        if (turn_confirm_frames && dx * dx + dy * dy <=
+            LINE_TURN_STABLE_M * LINE_TURN_STABLE_M)
+            ++turn_confirm_frames;
+        else
+            turn_confirm_frames = 1U;
+        turn_candidate = *command;
+        if (turn_confirm_frames >= LINE_TURN_CONFIRM_FRAMES +
+            ((turn_memory_dir && command->target_omega * turn_memory_dir > 0.0f) ? 2U : 0U))
+        {
+            reset_short_turn();
+            return 0U;
+        }
+    }
+    else
+    {
+        turn_confirm_frames = 0U;
+    }
+
+    if (turn_hold_frames >= LINE_TURN_MAX_HOLD_FRAMES)
+    {
+        reset_short_turn();
+        return 2U;
+    }
+    ++turn_hold_frames;
+    *command = *previous;
+    return 1U;
+}
+#endif
+/* Last verified straight exit command, used only during its short visibility gap. */
+static pure_pursuit_command_t straight_command;
+static uint32_t straight_command_tick;
+static uint8_t straight_command_valid;
 static uint32_t last_control_tick;
 static uint32_t timeout_ticks;
 static float tick_seconds;
@@ -255,6 +330,9 @@ void line_image_tx_poll(void)
 
 static void publish_setpoint(const line_follow_setpoint_t *next)
 {
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+    if (next->diag.jump_state != 4U) reset_short_turn();
+#endif
 #if LINE_FOLLOW_IMAGE_TX_ENABLE
     image_slot_t *staged = stage_image(next);
 #endif
@@ -357,16 +435,22 @@ static void watch_locked_exit(pure_pursuit_junction_t *junction, float distance,
         alternate_exit = choice;
         alternate_frames = 0U;
     }
-    if (alternate_frames < EXIT_STABLE_FRAMES) ++alternate_frames;
-    if (exit_lost_frames >= EXIT_RESELECT_FRAMES &&
-        alternate_frames >= EXIT_STABLE_FRAMES && choice && count >= 2U)
+    /* A straight exit can disappear briefly at a crossing. Require
+     * stronger evidence before releasing its lock in default routing. */
+    uint8_t straight_locked = locked == PURE_PURSUIT_EXIT_STRAIGHT;
+    uint8_t reselect_frames = straight_locked ? STRAIGHT_RESELECT_FRAMES : EXIT_RESELECT_FRAMES;
+    uint8_t stable_frames = straight_locked ? STRAIGHT_ALTERNATE_STABLE_FRAMES : EXIT_STABLE_FRAMES;
+    if (alternate_frames < stable_frames) ++alternate_frames;
+    if (exit_lost_frames >= reselect_frames &&
+        alternate_frames >= stable_frames && choice && count >= 2U)
     {
         pursuit_state.locked_exit = 0U;
         pursuit_state.clear_frames = 0U;
         reset_exit_watch();
     }
-    else if (exit_lost_frames <= EXIT_GRACE_FRAMES && count >= 2U &&
-             distance > JUNCTION_HOLD_M)
+    else if (count >= 2U &&
+             ((straight_locked && exit_lost_frames < reselect_frames) ||
+              (exit_lost_frames <= EXIT_GRACE_FRAMES && distance > JUNCTION_HOLD_M)))
     {
         junction->detected = 0U;  // 仅跟到入口中心，不延伸到其他出口
     }
@@ -479,6 +563,9 @@ void line_follow_task_init(void)
     setpoint = (line_follow_setpoint_t){0};
     frame_id = lost_frames = 0U;
     reset_observation();
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+    reset_short_turn();
+#endif
     camera_ready = 0U;
     near_col = -1;
 #if LINE_FOLLOW_ANTI_JUMP_ENABLE
@@ -494,6 +581,7 @@ void line_follow_task_init(void)
     junction_confirm_frames = 0U;
     finish_frames = 0U;
     pursuit_state = (pure_pursuit_state_t){0};
+    straight_command_valid = 0U;
     chassis_init();
     chassis_stop();
     ipm_init();
@@ -524,9 +612,15 @@ void line_follow_task_poll(void)
     next.diag.junction_x_m = -1.0f;
     next.diag.locked_exit = pursuit_state.locked_exit;
     next.diag.frame_id = frame_id;
-    if (edge - last_frame_edge != 2U || next.frame_tick - last_image_tick >= timeout_ticks)
+    uint8_t consecutive_frame = edge - last_frame_edge == 2U &&
+        next.frame_tick - last_image_tick < timeout_ticks;
+    if (!consecutive_frame)
     {
+        straight_command_valid = 0U;
         reset_observation();
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+        reset_short_turn();
+#endif
         lost_frames = 0U;
         near_col = -1;
 #if LINE_FOLLOW_ANTI_JUMP_ENABLE
@@ -557,7 +651,20 @@ void line_follow_task_poll(void)
         return;
     }
 
+    line_detect_set_locked_exit(pursuit_state.locked_exit);
     count = line_detect_with_hint(frame_copy, points, PATH_CAPACITY, near_col);
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+    /* ????????????????????? */
+    if (!consecutive_frame || pursuit_state.locked_exit || route_step != ROUTE_IDLE ||
+        (next.frame_tick - turn_memory_tick) * tick_seconds * 1000.0f >= LINE_TURN_MEMORY_MS)
+        turn_memory_dir = 0;
+    if (turn_memory_dir && count < 2U && line_detect_wide_rejects())
+    {
+        size_t recovered = line_detect_horizontal(frame_copy, points, PATH_CAPACITY,
+            near_col, turn_memory_dir);
+        if (recovered) count = recovered;
+    }
+#endif
 #if LINE_FOLLOW_ANTI_JUMP_ENABLE
     if (pursuit_state.locked_exit || route_step != ROUTE_IDLE ||
         (junction_route[0] && !junction_route[route_index]))
@@ -603,6 +710,9 @@ void line_follow_task_poll(void)
         next.diag.jump_state = 1U;
         jump_active = 0;
     }
+#endif
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+    int previous_near_col = near_col;
 #endif
     near_col = -1;
     int seed = count && points[0].row >= MT9V03X_1_H - 1 - 2 * LINE_DETECT_ROW_STEP
@@ -657,15 +767,88 @@ void line_follow_task_poll(void)
     next.diag.ground_count = (uint16_t)count;
     uint8_t observing = approach && !junction.detected;
     pure_pursuit_config_t cfg = pursuit_cfg;
+    if (pursuit_state.locked_exit == PURE_PURSUIT_EXIT_STRAIGHT)
+        cfg.junction_clear_frames = STRAIGHT_CLEAR_FRAMES;
     if (observing)
     {
         pursuit_state.clear_frames = 0U;
         cfg.cruise_speed_mps = JUNCTION_APPROACH_MPS;
         cfg.junction_speed_mps = JUNCTION_APPROACH_MPS;
     }
+    pursuit_state.turn_hint = 0;
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+    if (!approach && route_step == ROUTE_IDLE && !pursuit_state.locked_exit &&
+        next.diag.jump_state <= 1U)
+        pursuit_state.turn_hint = (int8_t)-turn_memory_dir;
+#endif
     next.status = pure_pursuit_update(&pursuit_state, &cfg, ground_path,
         count, &junction, &next.command);
     if (observing) pursuit_state.clear_frames = 0U;
+
+    if (next.status == PURE_PURSUIT_JUNCTION &&
+        pursuit_state.locked_exit == PURE_PURSUIT_EXIT_STRAIGHT &&
+        junction.detected && (projected_mask & PURE_PURSUIT_EXIT_STRAIGHT))
+    {
+        /* 同一次直行锁定时，若 probe_exit(0) 突然串到反侧斜支路导致角速度大幅反向跳变，
+         * 拒绝覆盖直行指令，继续沿原直行方向穿过路口。 */
+        if (straight_command_valid &&
+            (next.frame_tick - straight_command_tick) * tick_seconds * 1000.0f <
+                STRAIGHT_COMMAND_HOLD_MS &&
+            next.command.target_omega * straight_command.target_omega < 0.0f &&
+            fabsf(next.command.target_omega - straight_command.target_omega) > 1.5f)
+        {
+            next.command = straight_command;
+        }
+        else
+        {
+            straight_command = next.command;
+            straight_command_tick = next.frame_tick;
+            straight_command_valid = 1U;
+        }
+    }
+    else if (pursuit_state.locked_exit != PURE_PURSUIT_EXIT_STRAIGHT)
+    {
+        straight_command_valid = 0U;
+    }
+    else if (next.status == PURE_PURSUIT_TRACK && straight_command_valid &&
+        (next.frame_tick - straight_command_tick) * tick_seconds * 1000.0f <
+            STRAIGHT_COMMAND_HOLD_MS)
+    {
+        /* During a brief crossing gap, reject a strong reversal or the
+         * ambiguous approach target while the locked straight exit is hidden. */
+        if ((observing && !(projected_mask & PURE_PURSUIT_EXIT_STRAIGHT)) ||
+            (!approach && fabsf(next.command.target_omega) >= 1.2f &&
+             next.command.target_omega * straight_command.target_omega < -0.3f))
+            next.command = straight_command;
+    }
+
+    /* 路口锁定期间若只检出与锁定方向冲突的单侧出口，最多短时保持 5 帧；
+     * 超过 5 帧说明已进入新的单侧弯道，立即解锁放行，避免把真弯道锁死。 */
+    if (pursuit_state.locked_exit && junction_result.valid &&
+        (junction_result.exit_mask & (junction_result.exit_mask - 1U)) == 0U &&
+        junction_result.exit_mask != pursuit_state.locked_exit)
+    {
+        if (++conflict_exit_frames <= 5U)
+        {
+            pursuit_state.clear_frames = 0U;
+            if (next.status == PURE_PURSUIT_TRACK && setpoint.status != PURE_PURSUIT_STOP &&
+                setpoint.diag.locked_exit == pursuit_state.locked_exit)
+            {
+                next.command = setpoint.command;
+            }
+        }
+        else
+        {
+            pursuit_state.locked_exit = 0U;
+            pursuit_state.clear_frames = 0U;
+            conflict_exit_frames = 0U;
+            straight_command_valid = 0U;
+        }
+    }
+    else
+    {
+        conflict_exit_frames = 0U;
+    }
 
     next.diag.locked_exit = pursuit_state.locked_exit;
     if (next.status == PURE_PURSUIT_STOP)
@@ -696,6 +879,47 @@ void line_follow_task_poll(void)
         route_step = ROUTE_IDLE;
         junction_confirm_frames = 0U;
     }
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+    if (consecutive_frame && next.status == PURE_PURSUIT_TRACK && !approach && !pursuit_state.locked_exit &&
+        route_step == ROUTE_IDLE && setpoint.status == PURE_PURSUIT_TRACK &&
+        !setpoint.diag.locked_exit && (next.diag.jump_state == 0U ||
+            (turn_memory_dir && next.diag.jump_state == 1U)) &&
+        (setpoint.diag.jump_state == 0U || setpoint.diag.jump_state == 4U ||
+            (turn_memory_dir && (setpoint.diag.jump_state == 1U || setpoint.diag.jump_state == 2U))) &&
+        next.frame_tick - setpoint.frame_tick < timeout_ticks)
+    {
+        pure_pursuit_command_t previous = setpoint.command;
+        if (!turn_hold_frames) turn_start_tick = next.frame_tick;
+        /* ???????????????????????? */
+        uint8_t result = filter_short_turn(&next.command, &previous, ground_path, count);
+        if (result == 1U)
+        {
+            next.diag.jump_state = 4U;
+            next.diag.jump_ms = (uint16_t)((next.frame_tick - turn_start_tick) * tick_seconds * 1000.0f);
+            near_col = previous_near_col;
+            publish_setpoint(&next);
+            return;
+        }
+        if (result == 2U)
+        {
+            next.status = PURE_PURSUIT_STOP;
+            next.command = (pure_pursuit_command_t){0};
+            next.diag.reason = STOP_NO_TARGET;
+            next.diag.jump_state = 5U;
+            next.diag.jump_ms = (uint16_t)((next.frame_tick - turn_start_tick) * tick_seconds * 1000.0f);
+        }
+    }
+#endif
+#if LINE_FOLLOW_SHORT_TURN_ENABLE
+    if (next.status == PURE_PURSUIT_TRACK && !approach && !pursuit_state.locked_exit &&
+        route_step == ROUTE_IDLE && fabsf(next.command.target_omega) >= LINE_TURN_PREVIOUS_OMEGA)
+    {
+        turn_memory_dir = next.command.target_omega > 0.0f ? -1 : 1;
+        turn_memory_tick = next.frame_tick;
+    }
+    else if (approach || pursuit_state.locked_exit || route_step != ROUTE_IDLE)
+        turn_memory_dir = 0;
+#endif
     if (next.status != PURE_PURSUIT_STOP) near_col = seed;
 #if LINE_FOLLOW_ANTI_JUMP_ENABLE
     if (next.status == PURE_PURSUIT_TRACK && seed >= 0 && !approach)

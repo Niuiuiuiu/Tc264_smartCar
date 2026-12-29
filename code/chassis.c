@@ -8,6 +8,17 @@
 #define CHASSIS_INNER_WHEEL_STOP_COUNT 40.0f // 10 ms内侧轮置零阈值
 #define CHASSIS_OUTER_WHEEL_MIN_COUNT 60.0f // 10 ms外侧轮最低目标计数
 
+#ifndef CHASSIS_INNER_WHEEL_REVERSE_ENABLE
+#define CHASSIS_INNER_WHEEL_REVERSE_ENABLE 1U // 急弯内轮反转开关（0 恢复仅置零）
+#endif
+#define CHASSIS_INNER_WHEEL_REVERSE_THRESH 30.0f // 触发内轮反转的10 ms内轮阈值
+#define CHASSIS_INNER_WHEEL_REVERSE_COUNT 35.0f  // 10 ms内轮反转目标计数
+#define CHASSIS_TURN_OUTER_MIN_COUNT 95.0f       // 单轮/反转急弯时的10 ms外轮最低目标
+
+/* Minimum executable forward speed on a short visible path, counts/10 ms. */
+#define CHASSIS_LOW_SPEED_OUTER_COUNT 80.0f
+#define CHASSIS_LOW_SPEED_INNER_COUNT 60.0f
+
 extern motor_ctrl_t motor_left , motor_right;
 
 
@@ -59,13 +70,50 @@ void chassis_ctrl(float target_vel,float target_omega, float dt){
     float outer_min_count = CHASSIS_OUTER_WHEEL_MIN_COUNT * (dt / 0.01f);
     if (dt > 0.0f && target_count_left >= 0.0f && target_count_right >= 0.0f)
     {
+        float outer = fmaxf(target_count_left, target_count_right);
+        float outer_floor = fminf(CHASSIS_LOW_SPEED_OUTER_COUNT * (dt / 0.01f),
+                                  CAR_ENCODER_MAX_COUNTS_PER_DT);
+        if (outer > 0.0f && outer < outer_floor)
+        {
+            /* Scale both wheels together to preserve the planned curvature.
+             * If the inner wheel remains below the stop threshold, the
+             * existing one-wheel turn below can take over. */
+            float scale = outer_floor / outer;
+            target_count_left *= scale;
+            target_count_right *= scale;
+
+            float inner = fminf(target_count_left, target_count_right);
+            float inner_floor = CHASSIS_LOW_SPEED_INNER_COUNT * (dt / 0.01f);
+            if (inner >= inner_stop_count && inner > 0.0f && inner < inner_floor)
+            {
+                scale = fminf(inner_floor / inner, CAR_ENCODER_MAX_COUNTS_PER_DT / outer_floor);
+                target_count_left *= scale;
+                target_count_right *= scale;
+            }
+        }
+        float turn_outer_min = fminf(CHASSIS_TURN_OUTER_MIN_COUNT * (dt / 0.01f),
+                                     CAR_ENCODER_MAX_COUNTS_PER_DT);
+#if CHASSIS_INNER_WHEEL_REVERSE_ENABLE
+        float reverse_thresh = CHASSIS_INNER_WHEEL_REVERSE_THRESH * (dt / 0.01f);
+        float reverse_count = CHASSIS_INNER_WHEEL_REVERSE_COUNT * (dt / 0.01f);
+#endif
         if (target_count_left < inner_stop_count && target_count_right >= outer_min_count)
         {
+#if CHASSIS_INNER_WHEEL_REVERSE_ENABLE
+            target_count_left = target_count_left < reverse_thresh ? -reverse_count : 0.0f;
+#else
             target_count_left = 0.0f;
+#endif
+            if (target_count_right < turn_outer_min) target_count_right = turn_outer_min;
         }
         else if (target_count_right < inner_stop_count && target_count_left >= outer_min_count)
         {
+#if CHASSIS_INNER_WHEEL_REVERSE_ENABLE
+            target_count_right = target_count_right < reverse_thresh ? -reverse_count : 0.0f;
+#else
             target_count_right = 0.0f;
+#endif
+            if (target_count_left < turn_outer_min) target_count_left = turn_outer_min;
         }
     }
 

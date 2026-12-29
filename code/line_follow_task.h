@@ -24,6 +24,17 @@ void line_image_tx_poll(void);
 #define LINE_JUMP_RECOVERY_MS 300U
 #define LINE_JUMP_RECOVERY_VEL 0.28f
 
+#ifndef LINE_FOLLOW_SHORT_TURN_ENABLE
+#define LINE_FOLLOW_SHORT_TURN_ENABLE 1U
+#endif
+#define LINE_TURN_MEMORY_MS 300U
+#define LINE_TURN_SHORT_POINTS 6U
+#define LINE_TURN_NEAR_M 0.15f
+#define LINE_TURN_PREVIOUS_OMEGA 1.2f
+#define LINE_TURN_STABLE_M 0.04f
+#define LINE_TURN_CONFIRM_FRAMES 3U
+#define LINE_TURN_MAX_HOLD_FRAMES 5U
+
 #define LINE_FOLLOW_CONTROL_MS 10U
 
 #if LINE_FOLLOW_ENABLE
@@ -50,7 +61,7 @@ typedef struct {
     uint32_t lost_frames, frame_id, stop_events;
     float junction_x_m;  // 路口中心纵向距离，未检测到或投影失败为 -1
     uint16_t exit_lost_frames;  // 连续看到分叉但缺少已锁出口的帧数
-    uint8_t jump_state; // 0 normal, 1 research, 2 hold, 3 expired
+    uint8_t jump_state; // 0 normal, 1 research, 2 hold, 3 expired, 4 turn hold, 5 turn expired
     uint16_t jump_ms;
     float age_ms;  // 首帧前为 -1
 } line_follow_diagnostics_t;

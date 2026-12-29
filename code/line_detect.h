@@ -29,6 +29,8 @@ extern line_point_t points[MT9V03X_1_H / LINE_DETECT_ROW_STEP]; // ¼ÇÂ¼Ã¿ĞĞµÄ°×Ï
 extern junction_result_t junction_result;
 /** ÉÏÒ»´ÎÈë¿ÚËÑË÷¾Ü¾øµÄ³¬¿íÁÁ¶ÎÊı¡£ */
 uint16_t line_detect_wide_rejects(void);
+/** ÉèÖÃµ±Ç°ÒÑËø¶¨µÄÂ·¿Ú³ö¿ÚÑÚÂë£¨0 ±íÊ¾Î´Ëø¶¨£©¡£ */
+void line_detect_set_locked_exit(uint8_t exit_mask);
 
 /**
  * @brief ´Ó½ü¶Ë¿ªÊ¼¸ú×ÙÏàÁ¬µÄ°×Ïß£¬¼±ÍäÊ±ÇĞ»»ÖÁÖğÁĞËÑË÷¡£
@@ -46,6 +48,9 @@ size_t line_detect(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],line_point_t *points,
  */
 size_t line_detect_local(uint8_t image[MT9V03X_1_H][MT9V03X_1_W], line_point_t *out,
     size_t capacity, int hint, int radius);
+/** ?????????????????????????? */
+size_t line_detect_horizontal(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],
+    line_point_t *out, size_t capacity, int hint, int direction);
 size_t line_detect_with_hint(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],
     line_point_t *out, size_t capacity, int hint);
 
