@@ -41,8 +41,6 @@ typedef struct
 {
     uint8_t locked_exit;   /**< 已锁定出口的单个位标志，0 表示未锁定。 */
     uint8_t clear_frames; /**< 锁定期间连续收到的无路口且可循迹的帧数。 */
-    float last_distance_sq, last_speed;  // 上一有效目标和速度，停车时清除
-    uint8_t last_exit, short_pending, sharp_turn, wheel_limited;
     pure_pursuit_failure_t failure;  // 最近一次计算的失败原因
 } pure_pursuit_state_t;
 
@@ -66,7 +64,7 @@ typedef struct
 {
     float target_vel;   /**< 目标线速度，单位 m/s，向前为正。 */
     float target_omega; /**< 目标角速度，单位 rad/s，左转为正。 */
-    float aim_x, aim_y; // 本帧实际前视点，地面坐标，单位 m
+    float aim_x, aim_y; // Ground target for TC01 overlay only.
 } pure_pursuit_command_t;
 
 /** @brief 当前帧的循迹结果。 */
