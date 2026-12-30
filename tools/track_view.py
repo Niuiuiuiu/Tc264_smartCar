@@ -28,6 +28,8 @@ REASONS = ("RUN", "NO LINE", "IPM", "NO TARGET", "EXIT LOST", "ROUTE",
            "CAM TIMEOUT", "CTRL TIMEOUT", "FINISH", "INVALID", "CAM INIT",
            "LINE CONFIRM", "WHEEL OVERRUN")
 WAIT_REASONS = (10, 11)
+# High two route flag bits are only defined for the locked terminal guard.
+TIP_GUARDS = ("EXIT LOST", "TIP TIME", "TIP DIST", "TIP POSE")
 
 CSV_FIELDS = ([f"I{i}" for i in range(17)] +
               ["frame_id", "edge", "stm_tick", "u", "v", "rx_time",
@@ -402,6 +404,8 @@ def draw(frame, title, stats):
         guard = getattr(meta, "guard", None)
         first_reason = guard[2] if guard else reason
         cause_text = REASONS[first_reason] if first_reason else "UNKNOWN"
+        if first_reason == reason == 4 and route.visit == 45:
+            cause_text = TIP_GUARDS[route.flags >> 6]
         label(786, 334, f"Latched cause   {cause_text}", red, .52)
         label(786, 357, f"First RX lock   #{guard[1]}" if guard else "First RX lock   --", muted, .52)
         label(786, 380, f"This frame   {int(d[5])} white points", orange, .52)

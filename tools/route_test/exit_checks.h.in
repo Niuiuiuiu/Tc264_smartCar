@@ -1,0 +1,331 @@
+/* Real TC01 observations and control function boundary tests only. */
+/* Requires line_follow_task.c in the same translation unit. Hardware
+ * functions must expose exactly one fresh encoder input each tick. */
+static void restart_tick(int state, int visit, int flags, int age,
+                         float v, float omega, int left, int right, int ms)
+{
+    MODULE_STM0 += 100000U * ms;
+    setpoint = (line_follow_setpoint_t){0};
+    setpoint.frame_tick = MODULE_STM0;
+    setpoint.status = PURE_PURSUIT_JUNCTION;
+    setpoint.command.target_vel = v;
+    setpoint.command.target_omega = omega;
+    setpoint.diag.frame_id = 5;
+    setpoint.diag.route_state = state;
+    setpoint.diag.route_visit = visit;
+    setpoint.diag.route_flags = flags;
+    setpoint.diag.route_age_ms = age;
+    setpoint.diag.locked_exit = PURE_PURSUIT_EXIT_STRAIGHT;
+    encoder_input[0] = -left;
+    encoder_input[1] = right;
+    encoder_reads[0] = encoder_reads[1] = 0;
+    line_follow_task_control_tick();
+    assert(encoder_reads[0] == 1 && encoder_reads[1] == 1);
+    assert(duty[0] <= PWM_DUTY_MAX && duty[1] <= PWM_DUTY_MAX);
+}
+
+static void restart_arm(void)
+{
+    route_reset();
+    chassis_stop();
+    for (int i=0; i<3; i++)
+    {
+        restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,10*i,.10f,-2.0f,120,0,10);
+        assert(motor_right.target_speed == 0 && motor_right.feedforward == 0.0f);
+    }
+}
+
+static void check_restart(void)
+{
+    line_follow_task_init();
+    line_follow_task_prepare_control();
+    restart_arm();
+    for(int i=1; i<=12; ++i) {
+        restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,20+10*i,.218f,0,120,0,10);
+        assert(fabsf(applied.right_target-120.0f)<.001f && applied.left_target==applied.right_target);
+        assert(motor_right.info.dir==RIGHT);
+        assert(motor_left.feedforward==570.0f);
+        float add=(i>2 && i<=8) ? 180.0f : 0.0f;
+        assert(motor_right.feedforward == -(1070.0f+add));
+    }
+    for(int i=0;i<3;++i) restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,160,.10f,-2,120,0,10);
+    for(int i=0;i<6;++i) {
+        restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,200,.218f,0,120,0,10);
+        assert(motor_right.feedforward==-1070.0f);
+    }
+    restart_arm();
+    for(int i=0; i<2; ++i) restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,120,.218f,0,120,1,10);
+    restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,140,.218f,0,120,15,10);
+    assert(motor_right.feedforward == -1030.0f);
+    restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,150,.218f,0,120,30,10);
+    assert(motor_right.feedforward == -810.0f);
+    restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,160,.218f,0,120,0,10);
+    assert(motor_right.feedforward == -1070.0f);
+    for(int mode=0;mode<7;++mode) {
+        restart_arm();
+        for(int i=0;i<2;++i) restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,120,.218f,0,120,0,10);
+        restart_tick(8,45,mode==4 ? 7 : 11,130,mode==3 ? -.218f : .218f,0,
+                     mode==0 ? 928 : 120,mode==1 ? 620 : 0,mode==2 ? 14 : 10);
+        if(mode<2) assert(duty[0]==0 && duty[1]==0);
+        if(mode==0) assert(motor_right.feedforward==-1070.0f);
+        if(mode==1) assert(motor_right.feedforward==0.0f);
+        if(mode==2 || mode==4) assert(motor_right.feedforward==-1070.0f);
+        if(mode==3) assert(motor_right.feedforward==1070.0f);
+        if(mode==5 || mode==6) {
+            assert(motor_right.feedforward==-1250.0f);
+            if(mode==5) chassis_stop();
+            else restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,150,.218f,0,120,0,105);
+            assert(!motor_right.restart.enabled && !motor_right.restart.stopped_ticks &&
+                   !motor_right.restart.drive_ticks && !duty[0] && !duty[1]);
+        }
+        for(int i=0;i<6;++i) {
+            restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,190,.218f,0,120,0,10);
+            assert(motor_right.feedforward==-1070.0f);
+        }
+    }
+    for(int mode=0;mode<6;++mode) {
+        route_reset();
+        chassis_stop();
+        for(int i=0;i<12;++i) {
+            restart_tick(mode==0 ? 7 : 8, mode==1 ? 44 : 45, mode==2 ? 7 : 11,
+                         mode==3 ? 460 : 20, .10f,i<(mode==4?2:4)?-2:0,120,
+                         (mode==5 && i<4) ? 28 : 0,10);
+            if(i>=4) assert(motor_right.feedforward==-1070.0f);
+        }
+    }
+
+    for (int mode=0; mode<6; ++mode) {
+        restart_arm();
+        for(int i=0;i<2;++i) restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,120,.218f,0,120,0,10);
+        if (mode<=2) {
+            restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,130,.218f,0,mode==0?-928:120,mode==1?-905:0,mode==2?7:10);
+            if(mode<2) assert(!duty[0] && !duty[1]);
+        } else if (mode==3) {
+            restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,130,.1f,-2.0f,120,0,10);
+            assert(motor_right.feedforward==0.0f);
+        } else if (mode==4) {
+            restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,130,.218f,0,120,-30,10);
+            assert(motor_right.feedforward==-810.0f);
+        } else {
+            motor_ctrl(&motor_right,-120,NAN);
+        }
+        for(int i=0;i<4;++i) restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,150,.1f,-2.0f,120,0,10);
+        for(int i=0;i<8;++i) {
+            restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,190,.218f,0,120,0,10);
+            assert(motor_right.feedforward==-1070.0f);
+        }
+    }
+    restart_arm();
+    for (int i=0; i<2; ++i)
+        restart_tick(RM_LOCK,45,11,120,.218f,0,120,0,10);
+    /* Remain below the 100 ms camera timeout but with no fresh image. */
+    setpoint.frame_tick=MODULE_STM0-3100000U;
+    MODULE_STM0+=1000000U;
+    line_follow_task_control_tick();
+    assert(applied.age_ms>40 && applied.reason==STOP_NONE && motor_right.feedforward==-1070);
+    /* During right wheel recovery the left wheel must not run away.
+     * Once the feedback recovers, the regular slew rate applies again. */
+    restart_arm();
+    for (int i=1; i<=7; ++i) {
+        restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,120,.218f,-.8284f,120,0,10);
+        assert(applied.right_target==120);
+        if (i<=6) assert(applied.left_target>=120 && applied.left_target<=135);
+        else assert(applied.left_target>135 && applied.left_target<=144);
+    }
+    restart_arm();
+    for (int i=1; i<=3; ++i)
+        restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,120,.218f,-.8284f,120,32,10);
+    assert(applied.left_target>135 && motor_right.restart.drive_ticks==8);
+    restart_arm();
+    for (int i=1; i<=4; ++i)
+        restart_tick(RM_LOCK,45,RM_ODOM|RM_EXIT|RM_VISION,120,.218f,.8284f,120,0,10);
+    assert(applied.left_target==120 && applied.right_target>135);
+    puts("PASS  Right restart, limited left demand, wheel recovery, faults and reset");
+}
+
+/* Decision boundaries only. No additional frames or movement after a stop. */
+static void check_tail_recheck(void)
+{
+    route_reset();
+    line_follow_setpoint_t next = {0};
+    sq_state.phase = SQ_LOCKED;
+    sq_state.crossed = 1U;
+    sq_state.tracked = 8U;
+    sq_state.dx = .099f;
+    sq_start_tail(10U);
+    sq_state.tail_pred_y = .076f;
+    sq_state.dy = .083f;
+    sq_state.tail_seen = 3U;
+    const sq_state_t allowed = sq_state;
+    sq_drive_tip(&next,1U,30U);
+    assert(next.status && !next.diag.reason && sq_state.phase == SQ_LOCKED);
+    assert(sq_state.dy == allowed.tail_pred_y && sq_state.tail_review == 1U);
+    assert(sq_state.tail_budget == allowed.tail_budget && sq_state.tail_ms == allowed.tail_ms);
+    const sq_state_t pending = sq_state;
+
+    sq_state.dy = .075f;
+    sq_drive_tip(&next,1U,50U);
+    assert(next.status && sq_state.tail_review == 2U);
+    sq_state.dy = .083f;
+    sq_drive_tip(&next,1U,70U);
+    assert(sq_state.phase == SQ_GUARD && !next.status && next.diag.reason == STOP_EXIT_LOST);
+    for (unsigned k = 0U; k < 15U; ++k)
+    {
+        sq_state = k < 3U ? pending : allowed;
+        uint8_t seen = 1U;
+        switch (k)
+        {
+        case 0: sq_state.dy = .081f; break;
+        case 1: seen = 0U; break;
+        case 2: sq_state.tail_pred_y = .081f; break;
+        case 3: seen = 0U; break;
+        case 4: sq_state.tail_pred_y = .081f; break;
+        case 5: sq_state.dy = .086f; break;
+        case 6: sq_state.tail_seen = 2U; break;
+        case 7: sq_state.tracked = 3U; break;
+        case 8: sq_state.lost_frames = 1U; break;
+        case 9: sq_state.tail_budget = -.001f; break;
+        case 10: sq_state.tail_pred_y = 1.0f; break;
+        case 11: sq_state.dx = .079f; break;
+        case 12: sq_state.angle = .96f; break;
+        case 13: sq_state.tail_pred_y = .065f; break;
+        case 14: sq_state.tail_pred_y = .078f; sq_state.dy = .081f; break;
+        }
+        sq_drive_tip(&next,seen,50U);
+        assert(sq_state.phase == SQ_GUARD && !next.status && next.diag.reason == STOP_EXIT_LOST);
+    }
+
+    sq_state = allowed;
+    sq_state.dy = -.083f;
+    sq_state.tail_pred_y = -.076f;
+    sq_drive_tip(&next,1U,30U);
+    assert(next.status && sq_state.dy == -.076f && sq_state.tail_review == 1U);
+
+    sq_state = allowed;
+    sq_state.dy = .015f;
+    sq_state.dx = .040f;
+    sq_state.trip = .016f;
+    sq_drive_tip(&next,0U,50U);
+    assert(next.status && fabsf(sq_state.tail_lead-.004f) < .00001f);
+    assert(fabsf(next.command.aim_y-.009f) < .00001f);
+    sq_state.trip = .033f;
+    sq_state.dx = .003f;
+    sq_drive_tip(&next,0U,70U);
+    assert(next.status && sq_state.tail_lead == .005f && next.command.aim_y == 0.0f);
+    assert(sq_state.phase == SQ_LOCKED && !next.diag.reason);
+    sq_state.dx = 0.0f;
+    sq_state.tail_floor = sq_state.trip + .031f;
+    sq_drive_tip(&next,0U,90U);
+    assert(sq_state.phase == SQ_GUARD && !next.status && next.diag.reason == STOP_EXIT_LOST);
+    assert(sq_state.tail_guard == SQ_LIMIT_TRAVEL);
+
+    /* Reaching 1 cm after expiration cannot restart the motion timer. */
+    for (unsigned dt=150U; dt<=151U; ++dt)
+    {
+        sq_state=allowed;
+        sq_state.dx=.040f;
+        sq_state.dy=.010f;
+        sq_state.trip=.010f;
+        sq_drive_tip(&next,0U,10U+dt);
+        if (dt==150U) assert(next.status && sq_state.motion_ms==160U);
+        else assert(!next.status && sq_state.tail_guard==SQ_LIMIT_TIME);
+    }
+    sq_state=allowed;
+    sq_state.dy=.010f;
+    sq_state.motion_ms=900U;
+    sq_drive_tip(&next,0U,911U);
+    assert(!next.status && sq_state.tail_guard==SQ_LIMIT_TIME);
+    /* Also verify publication on a subsequent latched frame. */
+    const uint8_t limits[] = {SQ_LIMIT_TIME, SQ_LIMIT_TRAVEL, SQ_LIMIT_POSE};
+    for (unsigned i=0; i<3; ++i)
+    {
+        route_reset();
+        rm.state=RM_LOCK;
+        rm.visit=45U;
+        rm.valid=1U;
+        rm.ms=i==0 ? 161U : 30U;
+        sq_state=allowed;
+        sq_state.dx=.040f;
+        sq_state.dy=i==2 ? .081f : .010f;
+        if (i==1) sq_state.tail_budget=-.001f;
+        for (int j=0; j<2; ++j)
+        {
+            rm.flags=RM_ODOM;
+            next=(line_follow_setpoint_t){0};
+            route_publish(&next);
+            assert(rm.state==RM_GUARD && setpoint.diag.reason==STOP_EXIT_LOST);
+            assert(setpoint.diag.route_flags==(RM_ODOM|limits[i]) && !setpoint.status);
+        }
+    }
+    route_reset();
+}
+
+/* The first record for each boot is the last observed pivot command.
+ * The optional second one is the measured cap, before any stop. Check
+ * intent against the real allocator, without advancing a vehicle model. */
+static void check_exit_steering(void)
+{
+    int kind, release=0, samples=0;
+    while ((kind=getchar())!=EOF)
+    {
+        int run=getchar(), u=getchar(), v=getchar();
+        ipm_ground_point_t aim;
+        assert(run>0 && ipm_uv_to_ground(u,v,&aim)==IPM_OK);
+        if (kind==0)
+        {
+            restart_arm();
+            float y=sq_release_right(aim.x,aim.y,1U);
+            assert(y<0 && y>=aim.y && sq_release_right(aim.x,aim.y,0U)==aim.y);
+            pure_pursuit_command_t cmd=route_aim(SQ_EXIT_SPEED_MPS,aim.x,y);
+            restart_tick(RM_LOCK,45,11,120,cmd.target_vel,cmd.target_omega,120,0,10);
+            ++samples;
+            if (applied.right_target>=120) ++release;
+            if (run==17 || run==21)
+            {
+                assert(applied.left_target==129 && applied.right_target==120);
+                printf("PASS  Run %d, last pivot aim %d/%d: new targets %.0f/%.0f\n",
+                       run,u,v,applied.left_target,applied.right_target);
+            }
+            continue;
+        }
+        float observed[4];
+        assert(kind==1 && fread(observed,sizeof(float),4,stdin)==4);
+        assert(fread(frame_copy,1,sizeof frame_copy,stdin)==sizeof frame_copy);
+        route_reset();
+        sq_state.phase=SQ_LOCKED;
+        sq_state.crossed=1;
+        sq_state.tracked=12;
+        sq_state.dx=observed[0];
+        sq_state.dy=observed[1];
+        sq_state.angle=observed[2];
+        sq_start_tail(0);
+        sq_state.tail_seen=3U;
+        sq_state.tail_prev_y=observed[3];
+        line_follow_setpoint_t next={0};
+        sq_drive_tip(&next,1U,20U);
+        assert(next.status && sq_state.phase==SQ_LOCKED);
+        float ax=next.command.aim_x, ay=next.command.aim_y;
+        if (run==17 || run==21)
+            assert(ay>aim.y+.012f && ay<=.301f*ax);
+        else assert(run==9 && fabsf(ay)<.015f);
+        assert(sq_tail_aim(ax,sq_state.dy,0U)<=.1801f*ax);
+        chassis_stop();
+        for (int i=0; i<12; ++i)
+        {
+            chassis_ctrl(next.command.target_vel,next.command.target_omega,.01f);
+            assert(motor_left.target_speed>=120 && -motor_right.target_speed>=120);
+            assert(motor_left.target_speed<=250 && -motor_right.target_speed<=250);
+        }
+        printf("PASS  Run %d, projected original aim %.1f mm, measured-cap command %.1f mm\n",
+               run,1000*aim.y,1000*ay);
+    }
+    if (samples)
+    {
+        assert(samples==21 && release==17);
+        printf("PASS  Immediate two-wheel demand at %d of %d recorded last pivot aims\n",release,samples);
+    }
+    assert(sq_release_right(.105f,-.045f,1U)==-.045f);
+    assert(sq_release_right(.120f,-.078f,1U)==-.078f);
+    assert(sq_release_right(.118f,.050f,1U)==.050f);
+    assert(sq_tail_aim(.123f,.025f,1U)==sq_tail_aim(.123f,.025f,0U));
+}

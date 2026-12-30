@@ -42,6 +42,7 @@ void motor_ctrl_init(void){            //阻力较大电机以i项驱动为主 p太大速度曲线
     motor_right.variable_i = 0U;
     motor_right.feedforward = 0.0f;
     motor_right.integral_alpha = 1.0f;
+    motor_right.restart = (motor_restart_t){0};
 }
 
 /** 动态前馈计算函数 */
@@ -84,6 +85,49 @@ static float motor_integral_alpha(const motor_ctrl_t *motor)
     return 1.0f - 0.75f * lib_clamp((fabsf(error) - 20.0f) / 60.0f, 0.0f, 1.0f);
 }
 
+/* The right drive is negative for forward motion. Count only real pivot
+ * samples, then wait two ticks for the normal feedforward to work. A moving
+ * wheel, a cancelled demand or the eighth tick ends this one-shot window. */
+#define RESTART_END_TICKS (MOTOR_RESTART_WAIT_TICKS + MOTOR_RESTART_BOOST_TICKS)
+#define RESTART_PWM       180.0f
+
+/* A fault exhausts this lock's allowance even if vision returns. */
+static void right_restart_cancel(void)
+{
+    motor_right.restart = (motor_restart_t){.drive_ticks = RESTART_END_TICKS};
+}
+
+static float right_restart_ff(float target, float dt)
+{
+    motor_restart_t *r = &motor_right.restart;
+    float speed = fabsf((float)motor_right.info.speed);
+    if (r->drive_ticks >= RESTART_END_TICKS) return 0.0f;
+    if (dt < .008f || dt > .012f || !isfinite(target) || target > 0.0f ||
+        fabsf((float)motor_left.info.speed) > CAR_ENCODER_STEP_LIMIT)
+    {
+        right_restart_cancel();
+        return 0.0f;
+    }
+    if (!r->drive_ticks && target == 0.0f)
+    {
+        if (speed >= 20.0f) r->stopped_ticks = 0U;
+        else if (r->stopped_ticks < MOTOR_RESTART_STOP_TICKS) ++r->stopped_ticks;
+        return 0.0f;
+    }
+    if (r->stopped_ticks < MOTOR_RESTART_STOP_TICKS)
+    {
+        r->stopped_ticks = 0U;
+        return 0.0f;
+    }
+    if (target > -.75f * CAR_DRIVE_MIN_COUNTS_10MS || speed >= MOTOR_RESTART_CUTOFF)
+    {
+        right_restart_cancel();
+        return 0.0f;
+    }
+    if (++r->drive_ticks <= MOTOR_RESTART_WAIT_TICKS) return 0.0f;
+    return -RESTART_PWM * (1.0f - speed / MOTOR_RESTART_CUTOFF);
+}
+
 void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
 {
     float speed;
@@ -91,6 +135,7 @@ void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
 
     // Reject invalid parameters before reading or clearing the encoder.
     if (motor == NULL || !isfinite(dt) || dt <= 0.0f) {
+        if (motor_right.restart.enabled) right_restart_cancel();
         return;
     }
 
@@ -108,6 +153,7 @@ void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
      * count become a large torque demand, even for a single control tick. */
     if (fabsf(speed) > CAR_ENCODER_STEP_LIMIT)
     {
+        if (motor_right.restart.enabled) right_restart_cancel();
         motor->feedforward = 0.0f;
         motor->info.pwm_output = 0;
         lib_pid_reset(&motor->pid);
@@ -115,10 +161,16 @@ void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
         return;
     }
     motor->feedforward = motor_calc_speed_feedforward(motor);
+    if (motor == &motor_right)
+    {
+        if (motor->restart.enabled) motor->feedforward += right_restart_ff(target_speed,dt);
+        else if (motor->restart.stopped_ticks || motor->restart.drive_ticks) right_restart_cancel();
+    }
     motor->integral_alpha = motor_integral_alpha(motor);
     pwm = lib_pid_ff_calc_scaled(&motor->pid, target_speed, (float)motor->info.speed,
         motor->feedforward, 0.0f, dt, motor->integral_alpha);
     if (!isfinite(pwm)) {
+        if (motor_right.restart.enabled) right_restart_cancel();
         lib_pid_reset(&motor->pid);
         drv_motor_set_duty(&motor->info, 0U);
         return;

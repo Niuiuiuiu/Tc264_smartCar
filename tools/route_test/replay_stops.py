@@ -7,6 +7,7 @@ generated. Recorded wheel samples are not a full 10 ms encoder history.
 """
 import argparse
 from itertools import groupby
+import math
 from pathlib import Path
 import shutil
 import struct
@@ -24,14 +25,16 @@ def compile_replay(work):
     code = check.REPO / "code"
     for stub in check.STUBS:
         (work / (stub + ".h")).touch()
-    for name in ("replay_stops.c", "host.h"):
+    for name in ("replay_stops.c", "host.h", "exit_checks.h"):
         shutil.copyfile(check.HERE / (name + ".in"), work / name)
     exe = work / "replay_stops.exe"
     cmd = ["gcc", "-std=c11", "-O2", "-fno-strict-aliasing", "-include", "host.h",
-           "-I.", "-I" + str(code), "-DLINE_FOLLOW_IMAGE_TX_ENABLE=0"]
+           "-I.", "-I" + str(code), "-DLINE_FOLLOW_IMAGE_TX_ENABLE=0", "-DTC01_DRIVE_CHECKS"]
     cmd += ["-I" + str(p) for p in (code / "Lib").iterdir() if p.is_dir()]
     cmd += ["-o", str(exe), "replay_stops.c"]
-    cmd += [str(code / p) for p in ("line_detect.c", "pure_pursuit.c", "ipm.c", "chassis.c")]
+    cmd += [str(code / p) for p in ("line_detect.c", "pure_pursuit.c", "ipm.c", "chassis.c",
+                                   "motor_ctrl.c", "drv_motor.c", "Lib/Lib_pid/lib_pid.c",
+                                   "Lib/Lib_math/lib_math.c", "Lib/Lib_filter/lib_filter.c")]
     subprocess.run(cmd + ["-lm"], cwd=work, check=True)
     return exe
 
@@ -208,11 +211,53 @@ def check_long_start(exe, root):
     assert spike[1] == -702 and spike[3] == 24 and captures[-1][687][5][9] == 9
 
 
+def check_finish(exe, path):
+    """Check local commands on 191531. Do not extend a recorded trajectory."""
+    runs = [[]]
+    raw = path.read_bytes()
+    consumed = 0
+    for packet, frame in Stream().feed(raw):
+        consumed += len(packet)
+        if runs[-1] and (frame[0] < runs[-1][-1][0] or frame[1] < runs[-1][-1][1]):
+            runs.append([])
+        runs[-1].append(frame)
+    if consumed != len(raw) or len(runs) != 24 or sum(map(len, runs)) != 11824:
+        raise ValueError("Expected the complete 20261230_191531 recording")
+    # Local tape centre fits from the narrow white rows, transformed by
+    # ipm.c. Frame, forward/left mm, tangent degrees, prior observed left mm.
+    # Use these as local inputs only. Omitted 10 ms samples are unknown.
+    caps = {9: (1383, 125.5, 7.2, -11.2, 15.1),
+            17: (1357, 133.0, 73.9, 5.8, 59.0),
+            21: (1351, 130.2, 76.3, 4.0, 54.5)}
+    data = bytearray()
+    locked = []
+    for run, frames in enumerate(runs, 1):
+        tips = [f for f in frames if f[7].route.state == 8]
+        if not tips:
+            continue
+        locked.append(run)
+        last = max(i for i, f in enumerate(tips) if f[5][2] == 0)
+        frame = tips[last]
+        assert frame[7].route.flags == 11 and frame[7].route.hits >= 4
+        assert round(tips[last+1][5][2]) == 120 and abs(tips[last+1][5][3]) < 20
+        data += bytes((0, run, frame[3], frame[4]))
+        if run in caps:
+            fid, x, y, angle, prev_y = caps[run]
+            frame = next(f for f in tips if f[0] == fid)
+            assert frame[7].route.flags == 11 and not frame[5][16]
+            data += bytes((1, run, frame[3], frame[4]))
+            data += struct.pack("<4f", x/1000, y/1000, math.radians(angle), prev_y/1000)
+            data += frame[-1].tobytes()
+    assert set(range(1, 25)) - set(locked) == {2, 3, 14}
+    subprocess.run([str(exe), "exit"], input=data, check=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path)
     parser.add_argument("--turn-recordings", type=Path, help="Parent directory of the two 20261230 recordings")
     parser.add_argument("--long-start-recordings", type=Path, help="Parent of 185533 to 185749 TC01 files")
+    parser.add_argument("--finish-recording", type=Path, help="Complete 20261230_191531/run.tc01")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="tc264-observations-") as directory:
         exe = compile_replay(Path(directory))
@@ -221,3 +266,7 @@ if __name__ == "__main__":
             check_fix(exe, args.turn_recordings)
         if args.long_start_recordings:
             check_long_start(exe, args.long_start_recordings)
+        if args.finish_recording:
+            check_finish(exe, args.finish_recording)
+        else:
+            subprocess.run([str(exe), "exit"], input=b"", check=True)

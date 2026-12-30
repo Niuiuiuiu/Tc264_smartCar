@@ -24,6 +24,9 @@ enum {
 #define SQ_STUB_LENGTH_M      0.130f
 #define SQ_MAX_CAPS           12U
 
+/* High two route flag bits only on latched terminal EXIT_LOST. */
+enum { SQ_LIMIT_TIME = 0x40, SQ_LIMIT_TRAVEL = 0x80, SQ_LIMIT_POSE = 0xc0 };
+
 typedef struct {
     uint8_t phase, axis_hits, first_seen, crossed, confirm, mismatch, tail, predicted;
     float slope, offset, bar_x, entry_drift;
@@ -35,9 +38,12 @@ typedef struct {
     float bar_goal, tail_floor;   /* Encoder positions since square entry. */
     uint32_t bar_ms;
     float tail_budget;            /* Set once. A fleck cannot renew the budget. */
+    float tail_prev_y, tail_pred_y; /* Last observation and current odometry prior. */
+    float tail_lead;               /* One control period of travel, steering only. */
+    uint8_t tail_seen, tail_review; /* Consecutive good frames; 0 unused, 1 pending, 2 spent. */
     float tail_trip;              /* Last centimetre of encoder progress. */
     uint32_t tail_ms, motion_ms;
-    uint8_t return_bar, right_seen;
+    uint8_t return_bar, right_seen, tail_guard;
     uint32_t right_ms;
     float right_trip, right_turn;
     pure_pursuit_command_t right_cmd;
@@ -799,6 +805,9 @@ static uint8_t sq_check_return_distance(uint8_t seen, uint32_t now_ms)
 static void sq_start_tail(uint32_t now_ms)
 {
     sq_state.tail = 1U;
+    sq_state.tail_pred_y = 1.0f; /* No valid pre-fusion sample on the arming frame. */
+    sq_state.tail_lead = 0.0f;
+    sq_state.tail_seen = sq_state.tail_review = 0U;
     sq_state.motion_ms = sq_state.tail_ms = now_ms;
     sq_state.tail_trip = sq_state.trip;
     sq_state.tail_budget = sq_state.dx + SQ_TAIL_MARGIN_M;
@@ -831,10 +840,65 @@ static void sq_arm_tail(uint32_t now_ms, float s, float e)
     sq_start_tail(now_ms);
 }
 
+/* One noisy visual update may disagree with a well-established, in-view
+ * cap. Never waive a bad encoder prediction or add time/distance. The very
+ * next observation must recover, and this allowance cannot be armed again. */
+static uint8_t sq_tail_lateral_ok(uint8_t seen)
+{
+    float y = sq_state.dy, pred = sq_state.tail_pred_y;
+    uint8_t visible = seen && !sq_state.lost_frames && sq_state.dx > .080f;
+    if (sq_state.tail_review == 1U)
+    {
+        sq_state.tail_review = 2U;
+        if (!visible || fabsf(pred) > .080f || fabsf(y) > .080f)
+            return 0U;
+    }
+    if (fabsf(y) > .080f)
+    {
+        float jump = fabsf(y - pred);
+        if (!visible || sq_state.return_bar || sq_state.tail_review || sq_state.tail_seen < 3U ||
+            sq_state.tracked < 4U || fabsf(sq_state.angle) > .70f ||
+            fabsf(pred) > .078f || fabsf(y) > .085f ||
+            pred * y <= 0.0f || jump < .004f || jump > .012f)
+            return 0U;
+        sq_state.dy = pred;
+        sq_state.tail_review = 1U;
+    }
+    if (!visible) sq_state.tail_seen = 0U;
+    else if (sq_state.tail_seen < 3U) ++sq_state.tail_seen;
+    return 1U;
+}
+
+/* Unwind the last right only with a measured cap. Keep tight pivots
+ * (wheel ratio < .40); blend through release to |k| = 3.8, ratio .617
+ * at 124.5 mm track. No jump back to a tighter turn as the car aligns. */
+static float sq_release_right(float ax, float ay, uint8_t visible_tip)
+{
+    if (!visible_tip || ax < .110f || ay >= 0.0f || -ay > ax) return ay;
+    float k = -2.0f * ay / (ax * ax + ay * ay);
+    if (k >= 6.89f || k <= 3.80f) return ay;
+    float released = 3.80f + (6.89f - 3.80f) * fmaxf(0.0f, k - 6.55f) / (6.89f - 6.55f);
+    /* Invert pure pursuit on its shallow branch, keeping the same ax. */
+    float t = ax * released;
+    return -ax * t / (1.0f + sqrtf(fmaxf(0.0f, 1.0f - t * t)));
+}
+
+/* Use the extra steering range only on a measured end, never on the
+ * odometry-only tail. Ramp from 18% at 30 mm to 30% at 60 mm. With
+ * ax >= 123 mm this keeps |k| <= 4.48, below pivot entry on either side. */
+static float sq_tail_aim(float ax, float dy, uint8_t visible_tip)
+{
+    float slope = .18f;
+    if (visible_tip && fabsf(dy) > .030f)
+        slope += fminf(.12f, 4.0f * (fabsf(dy) - .030f));
+    return fminf(slope * ax, fmaxf(-slope * ax, dy));
+}
+
 /* Track the tangent through the crossing, then aim at the remaining cap.
  * Fade steering near the axle so a disappearing tip cannot cause a pivot. */
 static void sq_drive_tip(line_follow_setpoint_t *next, uint8_t seen, uint32_t now_ms)
 {
+    const uint8_t visible_tip = seen && !sq_state.return_bar && sq_state.tracked >= 4U;
     if (seen && sq_state.dx > .1f)
         sq_refine_axis();
     seen=sq_check_return_distance(seen,now_ms);
@@ -846,17 +910,32 @@ static void sq_drive_tip(line_follow_setpoint_t *next, uint8_t seen, uint32_t no
     sq_arm_tail(now_ms,s,e);
     if (sq_state.tail)
     {
-        if (sq_state.trip - sq_state.tail_trip >= .010f)
+        uint32_t dt = now_ms - sq_state.motion_ms;
+        /* A late centimetre must not restart an expired motion timer. */
+        if (dt <= 150U && sq_state.trip - sq_state.tail_trip >= .010f)
         {
+            /* The observed capture-to-control delay is about 10 ms.
+             * Soften only steering. Arrival still needs actual travel. */
+            sq_state.tail_lead = dt ?
+                fminf(.005f,(sq_state.trip - sq_state.tail_trip) * 10.0f / (float)dt) : 0.0f;
             sq_state.motion_ms = now_ms;
             sq_state.tail_trip = sq_state.trip;
         }
-        if (now_ms - sq_state.tail_ms > SQ_TAIL_TIME_MS ||
-            now_ms - sq_state.motion_ms > 150U || sq_state.tail_budget < 0.0f ||
-            fabsf(sq_state.dy) > .080f || fabsf(sq_state.angle) > .95f)
+        if (now_ms - sq_state.tail_ms > SQ_TAIL_TIME_MS || dt > 150U)
+            sq_state.tail_guard = SQ_LIMIT_TIME;
+        else if (sq_state.tail_budget < 0.0f)
+            sq_state.tail_guard = SQ_LIMIT_TRAVEL;
+        else if (fabsf(sq_state.angle) > .95f || !sq_tail_lateral_ok(seen))
+            sq_state.tail_guard = SQ_LIMIT_POSE;
+        if (sq_state.tail_guard)
         {
             sq_stop(next, STOP_EXIT_LOST);
             return;
+        }
+        if (sq_state.tail_review == 1U)
+        {
+            s = sq_state.dx * co + sq_state.dy * si;
+            e = co * sq_state.dy - si * sq_state.dx;
         }
         if (s <= 0.0f || sq_state.dx <= 0.0f)
         {
@@ -864,17 +943,26 @@ static void sq_drive_tip(line_follow_setpoint_t *next, uint8_t seen, uint32_t no
             /* A shifting cap can cross the axle plane too early. Finish
              * only the small, independently measured remainder, straight. */
             float left=sq_state.tail_floor-sq_state.trip;
-            if (done && left>0.0f && left<=.030f)
+            if (left > .030f) done = 0U;
+            if (done && left > 0.0f)
             {
                 sq_steer(next,SQ_EXIT_SPEED_MPS,SQ_EXIT_LOOKAHEAD_M,0.0f);
                 return;
             }
+            if (!done)
+                sq_state.tail_guard = left > .030f || s < -.035f || sq_state.dx < -.035f ?
+                    SQ_LIMIT_TRAVEL : SQ_LIMIT_POSE;
             sq_stop(next, done ? STOP_FINISH : STOP_EXIT_LOST);
             return;
         }
         float ax = fmaxf(SQ_EXIT_LOOKAHEAD_M,sq_state.dx);
-        float ay = fminf(.18f*ax,fmaxf(-.18f*ax,sq_state.dy));
-        ay *= fminf(1.0f,sq_state.dx/.060f);
+        /* Keep the usual response if already converging. Do not amplify
+         * an isolated observation or the single frame under review. */
+        uint8_t correct = visible_tip && sq_state.tail_seen >= 2U &&
+            sq_state.tail_review != 1U && sq_state.dy * sq_state.tail_prev_y > 0.0f &&
+            fabsf(sq_state.dy) >= fabsf(sq_state.tail_prev_y) - .001f;
+        float ay = sq_tail_aim(ax, sq_state.dy, correct);
+        ay *= fminf(1.0f,fmaxf(0.0f,sq_state.dx-sq_state.tail_lead)/.060f);
         sq_steer(next,SQ_EXIT_SPEED_MPS,ax,ay);
         return;
     }
@@ -887,6 +975,7 @@ static void sq_drive_tip(line_follow_setpoint_t *next, uint8_t seen, uint32_t no
     }
     float ax = SQ_EXIT_LOOKAHEAD_M * co - e * si;
     float ay = SQ_EXIT_LOOKAHEAD_M * si + e * co;
+    ay = sq_release_right(ax, ay, visible_tip);
     float curvature = 2.0f * ay / (ax * ax + ay * ay);
     float v = fminf(SQ_EXIT_SPEED_MPS, fmaxf(.13f, 1.55f * s));
     if (fabsf(curvature) > 1.0f)
@@ -986,9 +1075,18 @@ static void route_square_update(line_follow_setpoint_t *next, float ds_m, float 
             return;
     }
 
+    if (sq_state.tail) sq_state.tail_prev_y = sq_state.dy;
     if (sq_state.confirm || sq_state.phase == SQ_LOCKED)
         sq_predict(ds_m, dtheta_rad);
-    if (sq_state.tail) sq_state.tail_budget -= fabsf(ds_m);
+    if (sq_state.tail)
+    {
+        sq_state.tail_budget -= fabsf(ds_m);
+        /* This is the odometry-only prior. A stale or cropped observation
+         * cannot qualify for a one-frame visual recheck. */
+        if (now_ms - sq_state.last_seen_ms > 40U) sq_state.tail_seen = 0U;
+        sq_state.tail_pred_y = !sq_state.lost_frames && sq_state.tail_seen &&
+            sq_state.dx > .080f && fabsf(sq_state.angle) <= .95f ? sq_state.dy : 1.0f;
+    }
     /* A few pixels at the bottom cannot move the finish line. */
     sq_tip_t tip = sq_state.tail && sq_state.dx <= .080f ? (sq_tip_t){0} : sq_find_tip();
     if (sq_state.phase == SQ_SEARCH)
@@ -1002,6 +1100,7 @@ static void route_square_update(line_follow_setpoint_t *next, float ds_m, float 
     }
     else if (tip.support)
     {
+        if (sq_state.tail && fabsf(tip.y) > .090f) sq_state.tail_pred_y = 1.0f;
         sq_state.dx = .4f * sq_state.dx + .6f * tip.x;
         sq_state.dy = .4f * sq_state.dy + .6f * tip.y;
         sq_state.lost_frames = 0U;

@@ -5,15 +5,26 @@
 ## 烧录和发车
 
 1. 先架空驱动轮或断开电机电源。启动后会自动驱动，关闭上位机不会停车。
-2. 用 [V13 长直道发车版，阈值 200](Release/TC264_v13_long_t200.hex)。灰度大于 200 的像素判为白色。若按原先短白线发车，可以退回[短线发车版，阈值 200](Release/TC264_route_lock_v13_fix_t200.hex)、[阈值 180 的修订版](Release/TC264_route_lock_v13_fix.hex) 或 [V13 原版](Release/TC264_route_lock_v13.hex)。也可以在 ADS 使用当前工程的 `Debug/Seekfree_TC264_DualCam_Opensource_Library.elf`。若停在 `core0_main`，确认安全后按 F8 继续。
+2. 用 [V13 方框出口优化版](Release/TC264_v13_long_t200_exit.hex)。需要回退时可用[上次稳定的长直道发车版](Release/TC264_v13_long_t200.hex)。灰度大于 200 的像素判为白色。若按原先短白线发车，可以退回[短线发车版，阈值 200](Release/TC264_route_lock_v13_fix_t200.hex)、[阈值 180 的修订版](Release/TC264_route_lock_v13_fix.hex) 或 [V13 原版](Release/TC264_route_lock_v13.hex)。也可以在 ADS 使用当前工程的 `Debug/Seekfree_TC264_DualCam_Opensource_Library.elf`。若停在 `core0_main`，确认安全后按 F8 继续。
 3. 需要图传时在项目根目录运行 `python3.13 tools/track_view.py COM5 --baud 460800`。本机接收器是 COM5，Infineon 调试器是 COM6。重插后可用 `python3.13 -m serial.tools.list_ports -v` 核对。记录默认存到 `E:\TC264_runs` 下按时间命名的子目录。
 4. 如果用 AURIXFlasher 的 `-ver on -start off`，校验结束后芯片保持暂停。关掉车电源，拔掉烧录器与车板间的调试线，确认主板已断电。把车放在右侧长直道下端，车身中线对齐白线，车头沿长直道朝前。清空行车区域后用电池重新上电。完成或保护锁停后，回起点复位才能重新开始。
 
 在本机任意目录的 PowerShell 中执行下列命令即可烧录并校验。先确认驱动轮已架空或电机已断电。
 
 ```powershell
-& "D:\AURIX-Studio-1.10.40\tools\AurixFlasherSoftwareTool_v3.0.18\AURIXFlasher.exe" -hex "D:\Projects\Tc264_smartCar-main\Tc264_smartCar-main\Release\TC264_v13_long_t200.hex" -ver on -start off
+& "D:\AURIX-Studio-1.10.40\tools\AurixFlasherSoftwareTool_v3.0.18\AURIXFlasher.exe" -hex "D:\Projects\Tc264_smartCar-main\Tc264_smartCar-main\Release\TC264_v13_long_t200_exit.hex" -ver on -start off
 ```
+
+## V13 方框出口优化版
+
+从长直道发车版 `366a698` 继续调整。原版和本版的发车点、阈值 200、巡航 250、单轮上限 250、非零下限 120 相同。普通路段、六边形、首次直穿方框及绕圈顺序不变。当前版的[源码补丁](Release/TC264_v13_long_t200_exit.patch)以该提交为基线。
+
+- **最后一个右直角**。只有回程端点已锁定且有足够实测依据，才提前结束单轮转向。右轮连续 3 个控制周期收到零目标且反馈接近零，恢复前进后仍跟不上时，先给原控制器 2 拍起转，随后最多 6 拍增加随转速衰减的前馈，最多增加 180/10000 PWM。右轮反馈幅值达到 30 就撤掉。起转前 6 拍若仍在右转且右轮很慢，左轮目标暂限 135，避免左轮单独加速。只在锁定后 450 ms 内允许，失去视觉、控制周期异常和传感器故障会取消补偿。
+- **短白线回正**。连续看到端点且同向偏差没有明显缩小时，横向瞄点上限从前向距离的 18% 逐渐放宽到 30%。小偏差、横杠推算和只靠编码器时不放宽。若连续看到端点，仅一次视觉融合把偏差带到 80 至 85 mm，且编码器估计仍在 78 mm 内、跳变量为 4 至 12 mm，可用预测横偏复核一帧。下一帧必须恢复，明显偏离或失去复核依据仍停车。
+- **停车**。最后 8 cm 继续按原来确认的剩余距离走。根据实测进度，最多提前 5 mm 开始收小转向，不提前宣告完成，也不固定多走一段。原里程预算、900 ms 总时限和 150 ms 内前进 1 cm 的要求保留，超时后才累计满 1 cm 不再重置计时。若端点提示已到，但独立横杠估算仍差 30 mm 以上，保护停车。
+- **看上位机**。正常完成为 `9 FINISH / I9=8`。末段 `10 GUARD STOP / I9=4` 时，新增 `TIP POSE` 表示偏差、角度或复核失败，`TIP DIST` 表示行程用尽或终点距离不一致，`TIP TIME` 表示超时或进展不足。旧录像不补猜原因。
+
+实录 `20261230_191531` 共 24 次发车，21 次锁定出口。将其中最后一次单轮转向的实录瞄点重新投影到地面，17 处会立即给出双轮前进目标。第 17 趟第 1339 帧及第 21 趟第 1333 帧的单次指令检查均为左 129、右 120。第 1357、1351 帧用白线实测拟合值检查，左向瞄点分别约 39.9 和 39.1 mm，旧瞄点均约 23.5 mm。图传间隔通常约 60 ms，不能恢复全部 10 ms 编码器数据，以上结果只反映指令，实车停点和通过率还需验证。
 
 ## V13 长直道发车版
 
@@ -35,7 +46,7 @@
 在项目根目录复核这些片段和上位机，需保留本机原始录像。扩展图传字段只在离线复核时处理。
 
 ```powershell
-python3.13 -B tools/route_test/replay_stops.py E:/TC264_runs/20261229_175511/run.tc01 --turn-recordings E:/TC264_runs --long-start-recordings E:/TC264_runs
+python3.13 -B tools/route_test/replay_stops.py E:/TC264_runs/20261229_175511/run.tc01 --turn-recordings E:/TC264_runs --long-start-recordings E:/TC264_runs --finish-recording E:/TC264_runs/20261230_191531/run.tc01
 python3.13 -B -m unittest discover -s tools -p test_track_view.py
 ```
 

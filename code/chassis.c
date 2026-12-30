@@ -60,6 +60,7 @@ void chassis_init(void)
 
 void chassis_stop(void)
 {
+    motor_right.restart = (motor_restart_t){0};
     motion = (chassis_motion_t){0};
     motor_left.target_speed = motor_right.target_speed = 0.0f;
     drv_motor_set_duty(&motor_left.info, 0U);
@@ -135,6 +136,15 @@ void chassis_ctrl(float target_vel, float target_omega, float dt)
         hi = fmaxf(hi,prev_high-drop);
     }
     if (left == right) hi = lo;
+    /* During the last right exit the inside wheel may still be stationary.
+     * Hold back only the outside left wheel for the first six restart ticks.
+     * Use the previous encoder sample; motor_ctrl reads this tick exactly once. */
+    const motor_restart_t *r = &motor_right.restart;
+    if (r->enabled && r->stopped_ticks >= MOTOR_RESTART_STOP_TICKS &&
+        r->drive_ticks < MOTOR_RESTART_BOOST_TICKS && !pivot && side > 0 &&
+        left > right && right > 0.0f && dt >= .008f && dt <= .012f &&
+        fabsf((float)motor_right.info.speed) < MOTOR_RESTART_CUTOFF)
+        hi = fminf(hi, fmaxf(lo, floor_count + 15.0f));
     motion.low = lo;
     motion.high = hi;
     motion.side = side;

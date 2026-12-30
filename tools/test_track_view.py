@@ -50,6 +50,18 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("24 white points", labels)
         self.assertNotIn("STOP   OK", labels)
 
+    def test_terminal_guard_keeps_packet_shape_and_legacy_causes(self):
+        for visit, flags, reason, cause in (
+                (45, 1, 4, "EXIT LOST"), (45, 65, 4, "TIP TIME"),
+                (45, 129, 4, "TIP DIST"), (45, 193, 4, "TIP POSE"),
+                (44, 193, 4, "EXIT LOST"), (45, 193, 9, "INVALID")):
+            raw = packet(0x20, tv.ROUTE.pack(10, visit, 28, flags, 1341, 20), reason=reason)
+            [(_, frame)] = tv.Stream().feed(raw)
+            self.assertEqual(tv.csv_row(frame, 0)[tv.CSV_FIELDS.index("route_flags")], flags)
+            with patch.object(tv.cv2, "putText") as put:
+                tv.draw(frame, "REPLAY", "")
+            self.assertIn("Latched cause   " + cause, [c.args[1] for c in put.call_args_list])
+
     def test_timing_after_route_and_jump(self):
         times = (123, 65535, 4711, 98)
         block = struct.pack("<HHHH", *times)

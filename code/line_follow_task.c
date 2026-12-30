@@ -849,6 +849,18 @@ void line_follow_task_control_tick(void)
         }
     }
 #endif
+#if LINE_FOLLOW_ROUTE_ENABLE
+    /* Only the observed straight exit after the square's final right turn.
+     * Normal pivots, encoder-only travel, stops and faults get no assist. */
+    if (d.route_state != RM_LOCK || d.route_visit != 45U || d.route_age_ms > 450U)
+        motor_right.restart = (motor_restart_t){0};
+    else
+        motor_right.restart.enabled =
+            d.reason == STOP_NONE && !rm_invalid && d.frame_id && d.age_ms <= 40.0f &&
+            setpoint.status == PURE_PURSUIT_JUNCTION &&
+            d.locked_exit == PURE_PURSUIT_EXIT_STRAIGHT &&
+            d.route_flags == (RM_ODOM | RM_EXIT | RM_VISION);
+#endif
     if (!camera_ready || elapsed == 0U || elapsed >= timeout_ticks ||
         setpoint.status == PURE_PURSUIT_STOP || now - setpoint.frame_tick >= timeout_ticks)
     {

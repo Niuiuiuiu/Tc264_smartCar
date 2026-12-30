@@ -55,6 +55,7 @@ CSV 中的六个 route 开头的路线字段与右下角对应。
 
 - `route_state` 和 `route_visit` 为状态和行驶序号，`route_hits` 为车端确认计数。
 - `route_flags` 按位相加。1 为 ODOM 里程有效，2 为 LOCK 出口锁定，4 为 PRED 短时预测，8 为 VISION 视觉确认，16 为 LINE 转由实拍白线引导纠偏，32 为 EXIT 已检测到回环出口并按几何关系跟踪。亮色带下划线表示该位有效。
+- 方框出口优化版仅在 `route_state=10`、`route_visit=45`、`I9=4` 时使用 `route_flags` 的最高两位。按 `route_flags & 0xC0` 读取，`0x40` 为 TIP TIME（超时或进展不足），`0x80` 为 TIP DIST（行程上限或距离不一致），`0xC0` 为 TIP POSE（横偏、方向或复核不符）。0 表示没有细分原因，仍显示 EXIT LOST。低六位和包长度不变。
 - `route_progress_cm` 为总进度估计，画面换算成米。紧邻的 State 毫秒数来自 `route_age_ms`，记录本状态持续时间。
 
 旧包缺失的字段留空，画面显示 No route telemetry，和明确收到 ROUTE 0 有区别。旧地图实验包显示 OLD MAP，保留 map_state、map_leg、map_hits、map_age_ms、map_progress_cm、map_scale_pct 和绿色投影点。I9 等于 11 或 12 的旧版记录分别代表等待确认、轮速超限。

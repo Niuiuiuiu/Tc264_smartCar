@@ -4,6 +4,16 @@
 #include "drv_motor.h"
 #include "lib_pid.h"
 
+/* Both the wheel allocator and the right motor use this one-shot window. */
+#define MOTOR_RESTART_STOP_TICKS  3U
+#define MOTOR_RESTART_WAIT_TICKS  2U
+#define MOTOR_RESTART_BOOST_TICKS 6U
+#define MOTOR_RESTART_CUTOFF     30.0f
+
+typedef struct {
+    uint8_t enabled, stopped_ticks, drive_ticks;
+} motor_restart_t;
+
 typedef struct{
     motor_info info;
     lib_pid_t pid;
@@ -14,6 +24,7 @@ typedef struct{
     float feedforward;    // 带方向的前馈 PWM
     float integral_alpha; // 本周期积分增量系数
     uint8_t variable_i;   // 非零启用变速积分
+    motor_restart_t restart;
 } motor_ctrl_t;
 
 /**

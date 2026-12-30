@@ -993,6 +993,9 @@ static void route_publish(line_follow_setpoint_t *next)
     next->diag.route_visit = rm.visit;
     next->diag.route_hits = rm.hits;
     next->diag.route_flags = rm.flags;
+    /* Repeat the cause even if the transition frame never reached the PC. */
+    if (rm.state == RM_GUARD && rm.visit == 45U && rm.reason == STOP_EXIT_LOST)
+        next->diag.route_flags |= sq_state.tail_guard;
     next->diag.route_progress_cm = (uint16_t)(100.0f*fminf(route_map[46].s,rm.s)+.5f);
     uint32_t age = rm.ms - rm.state_ms;
     next->diag.route_age_ms = age > 65535U ? 65535U : (uint16_t)age;

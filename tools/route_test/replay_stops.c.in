@@ -10,13 +10,13 @@
 
 uint32_t MODULE_STM0;
 uint8_t mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];
-motor_ctrl_t motor_left, motor_right;
-/* Check the real wheel allocator without a motor or motion model. */
-void motor_ctrl_init(void) {}
-void motor_ctrl(motor_ctrl_t *m, float v, float dt) { (void)dt; m->target_speed=v; }
-void drv_motor_set_duty(motor_info *m, uint32_t d) { (void)m; (void)d; }
-void drv_motor_get_encoder(motor_info *m) { (void)m; }
-void lib_pid_reset(lib_pid_t *pid) { (void)pid; }
+/* Each encoder is read exactly once by the control tick. */
+static int encoder_input[2], encoder_reads[2];
+static unsigned duty[2];
+int16_t encoder_get_count(int i) { ++encoder_reads[i]; return (int16_t)encoder_input[i]; }
+void encoder_clear_count(int i) { encoder_input[i]=0; }
+void pwm_set_duty(int i, uint32_t d) { duty[i]=d; }
+#include "exit_checks.h"
 
 static void check_drive(void)
 {
@@ -218,6 +218,13 @@ int main(int argc, char **argv)
 #endif
     assert(argc==2 && sizeof(observation_t)==24);
     ipm_init();
+    if (!strcmp(argv[1],"exit"))
+    {
+        check_restart();
+        check_tail_recheck();
+        check_exit_steering();
+        return 0;
+    }
     check_drive();
     check_encoder();
     check_stops();
