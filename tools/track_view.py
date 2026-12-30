@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import cv2
 import numpy as np
@@ -17,6 +17,7 @@ import numpy as np
 HEADER = struct.Struct("<4sHIIIBBB17f")
 ROUTE = struct.Struct("<BBBBHH")
 TIMING = struct.Struct("<HHHH")
+CLEARANCE = struct.Struct("<bbbbBHHH")
 LEGACY_MAP = struct.Struct("<BBBBHBB")
 ROUTE_STATES = ("DISABLED", "TRACK", "HEX APPROACH", "HEX LOOP", "HEX EXIT",
                 "SQUARE APPROACH", "SQUARE LOOP", "FIND TIP", "TIP LOCK",
@@ -26,7 +27,7 @@ FLAG_X = (786, 837, 886, 934, 992, 1037)
 MAP_STATES = ("OFF", "TRACK", "PREDICT", "HOLD", "FINISH", "WAIT")
 REASONS = ("RUN", "NO LINE", "IPM", "NO TARGET", "EXIT LOST", "ROUTE",
            "CAM TIMEOUT", "CTRL TIMEOUT", "FINISH", "INVALID", "CAM INIT",
-           "LINE CONFIRM", "WHEEL OVERRUN")
+           "LINE CONFIRM", "WHEEL OVERRUN", "LEFT STALL", "RIGHT STALL", "BOTH STALLED")
 WAIT_REASONS = (10, 11)
 
 CSV_FIELDS = ([f"I{i}" for i in range(17)] +
@@ -34,7 +35,9 @@ CSV_FIELDS = ([f"I{i}" for i in range(17)] +
                "using_memory", "path_cause", "memory_points", "memory_ms",
                "map_state", "map_leg", "map_hits", "map_age_ms", "map_progress_cm", "map_scale_pct",
                "route_state", "route_visit", "route_hits", "route_flags", "route_progress_cm", "route_age_ms",
-               "detect_us", "route_us", "work_us", "control_us"])
+               "detect_us", "route_us", "work_us", "control_us",
+               "front_y_mm", "rear_y_mm", "front_gap_mm", "rear_gap_mm",
+               "clearance_action", "clearance_frames", "clearance_both", "clearance_risk"])
 
 CAUSES = ("OK", "NO LINE", "SHORT", "NEAR", "REVERSE", "VERIFY", "EXPIRED", "JUMP RESEARCH", "JUMP HOLD", "JUMP EXPIRED")
 
@@ -55,13 +58,26 @@ class TimingTelemetry(NamedTuple):
     control_us: int
 
 
+class ClearanceTelemetry(NamedTuple):
+    """Estimated tape positions (left positive) and inner tyre margins in mm."""
+    front_y: Optional[int]
+    rear_y: Optional[int]
+    front_gap: Optional[int]
+    rear_gap: Optional[int]
+    action: int
+    frames: int
+    both: int
+    risk: int
+
+
 class FrameMeta(tuple):
     """Keep the five-item memory tuple and nine-item frame API used by replay tools."""
-    def __new__(cls, memory, legacy_map=None, route=None, timing=None):
+    def __new__(cls, memory, legacy_map=None, route=None, timing=None, clearance=None):
         obj = super().__new__(cls, memory)
         obj.legacy_map = legacy_map
         obj.route = route
         obj.timing = timing
+        obj.clearance = clearance
         obj.relative_ms = None
         obj.guard = None
         return obj
@@ -73,7 +89,8 @@ def csv_row(frame, rx_time):
     return (frame[5] + list(frame[:5]) + [rx_time] + list(meta[:4]) +
             (list(meta.legacy_map[:6]) if meta.legacy_map else missing) +
             (list(meta.route) if meta.route else missing) +
-            (list(meta.timing) if meta.timing else [None] * 4))
+            (list(meta.timing) if meta.timing else [None] * 4) +
+            (list(meta.clearance) if meta.clearance else [None] * 8))
 
 
 def decode(packet):
@@ -86,7 +103,7 @@ def decode(packet):
     pos = HEADER.size + 2*n
     xy = np.frombuffer(packet, np.uint8, 2*n, HEADER.size).reshape(-1, 2)
     memory = (0, 0, 0, 0, np.empty((0, 2), np.uint8))
-    legacy_map = route = timing = None
+    legacy_map = route = timing = clearance = None
     if mode & 0x80:
         mode &= ~0x80
         used, cause, count, age, visible = packet[pos:pos+5]
@@ -115,7 +132,16 @@ def decode(packet):
         mode &= ~0x10
         timing = TimingTelemetry(*TIMING.unpack_from(packet, pos))
         pos += TIMING.size
-    meta = FrameMeta(memory, legacy_map, route, timing)
+    if mode & 0x08:
+        mode &= ~0x08
+        *mm, action, frames, both, risk = CLEARANCE.unpack_from(packet, pos)
+        # Risk can also count frames with just one known axle.
+        if action & ~7 or both > frames or risk > frames:
+            raise ValueError
+        clearance = ClearanceTelemetry(*(None if x == -128 else x for x in mm),
+                                       action, frames, both, risk)
+        pos += CLEARANCE.size
+    meta = FrameMeta(memory, legacy_map, route, timing, clearance)
     data = packet[pos:-2]
     if mode == 1:
         im = np.unpackbits(np.frombuffer(data, np.uint8), bitorder="little").reshape(120, 188)*255
@@ -381,9 +407,11 @@ def draw(frame, title, stats):
     color = orange if reason in WAIT_REASONS else (red if reason and reason != 8 else green)
     stale = title.startswith("NO DATA")
     locked = route is not None and route.state == 10
+    clearance = getattr(meta, "clearance", None)
     heading = "STOP LATCHED" if locked else REASONS[reason]
     label(786, 32, ("LAST  " if stale else "") + heading, muted if stale else red if locked else color, .72)
     status = "WAIT" if reason in WAIT_REASONS else ("STOP" if reason else ("MEMORY" if used else "LIVE"))
+    detail = "" if reason and not cause else "   " + CAUSES[cause]
     for x, header in ((786, "WHEEL"), (868, "TARGET"), (975, "ACTUAL")):
         label(x, 58, header, muted, .47)
     for i, name in enumerate(("LEFT", "RIGHT")):
@@ -405,9 +433,20 @@ def draw(frame, title, stats):
         label(786, 334, f"Latched cause   {cause_text}", red, .52)
         label(786, 357, f"First RX lock   #{guard[1]}" if guard else "First RX lock   --", muted, .52)
         label(786, 380, f"This frame   {int(d[5])} white points", orange, .52)
+    elif clearance is not None:
+        label(786, 334, "Est gap mm", muted, .50, 104)
+        for x, axle, gap in ((894, "F", clearance.front_gap), (987, "R", clearance.rear_gap)):
+            value = "--" if gap is None else f"{gap:+d}"
+            color = muted if gap is None or stale else red if gap < 0 else orange if gap < 10 else green
+            label(x, 334, f"{axle} {value}", color, .52, 88)
+        label(786, 357, f"Both {clearance.both}/{clearance.frames}", scale=.49, width=170)
+        label(960, 357, f"Risk {clearance.risk}", orange if clearance.risk else muted, .49)
+        actions = [name for mask, name in ((1, "SLOW"), (2, "NEAR AIM"), (4, "PREVIEW"))
+                   if clearance.action & mask]
+        note = " / ".join(actions) if actions else status + detail
+        label(786, 380, "STALE FRAME" if stale else note, orange if actions and not stale else muted, .5)
     else:
         label(786, 334, "Orange: live   Cyan: memory", muted, .5)
-        detail = "" if reason and not cause else "   " + CAUSES[cause]
         label(786, 357, "STALE FRAME" if stale else status + detail, scale=.52)
         label(786, 380, f"Memory {count} pts   {age} ms", scale=.52)
     cv2.line(screen, (786, 394), (1074, 394), (95, 88, 85), 1)

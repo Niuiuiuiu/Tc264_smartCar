@@ -33,6 +33,98 @@ def packet(mode=0, extra=b"", *, n=0, reason=0, frame=100, tick=123):
 
 
 class ViewerTests(unittest.TestCase):
+    def test_clearance_after_existing_blocks_preserves_image_and_csv(self):
+        cols = ["front_y_mm", "rear_y_mm", "front_gap_mm", "rear_gap_mm",
+                "clearance_action", "clearance_frames", "clearance_both", "clearance_risk"]
+        self.assertEqual(tv.CSV_FIELDS[-8:], cols)
+        jump = bytes((1, 2, 24, 60, 24)) + bytes((47, 13))*24
+        route = tv.ROUTE.pack(6, 42, 1, 3, 99, 15)
+        timing = (12, 34, 56, 78)
+        values = (45, -32, -5, 8, 7, 65535, 56101, 72)
+        block = struct.pack("<bbbbBHHH", *values)
+        for bit in (0, 1):
+            for prefix, flags in ((b"", 0), (jump + route + tv.TIMING.pack(*timing), 0xb0)):
+                wire = packet(flags | 0x08 | bit, prefix + block, n=24)
+                if flags and bit:
+                    self.assertEqual(len(wire), 3039)
+                st = tv.Stream()
+                [(raw, f)] = [pair for i in range(0, len(wire), 7) for pair in st.feed(wire[i:i+7])]
+                self.assertEqual(raw, wire)
+                self.assertEqual((len(f), len(f[7])), (9, 5))
+                self.assertEqual(f[7].clearance, values)
+                self.assertEqual(f[7].clearance.front_gap, -5)
+                self.assertEqual(f[7].timing, timing if flags else None)
+                self.assertEqual(f[7].route.visit if flags else f[7].route, 42 if flags else None)
+                self.assertEqual(f[-1][0, 0], 255)
+                self.assertEqual(np.count_nonzero(f[-1]), 1)
+                self.assertEqual(tv.csv_row(f, 0)[-8:], list(values))
+                with patch.object(tv.cv2, "putText") as put:
+                    tv.draw(f, "REPLAY", "")
+                labels = {c.args[1]: c.args[5] for c in put.call_args_list}
+                self.assertEqual(labels["F -5"], (70, 100, 255))
+                self.assertEqual(labels["R +8"], (40, 195, 255))
+                self.assertIn("Both 56101/65535", labels)
+                self.assertIn("Risk 72", labels)
+                self.assertIn("SLOW / NEAR AIM / PREVIEW", labels)
+
+    def test_clearance_unknown_partial_and_latched(self):
+        for rear, gap in ((-128, -128), (-41, -1), (0, 40)):
+            block = tv.CLEARANCE.pack(-128, rear, -128, gap, 0, 7, 0, 1)
+            f = tv.decode(packet(0x08, block))
+            expected = [None, None if rear == -128 else rear, None, None if gap == -128 else gap]
+            self.assertEqual(tv.csv_row(f, 0)[-8:], expected + [0, 7, 0, 1])
+            with patch.object(tv.cv2, "putText") as put:
+                tv.draw(f, "LIVE REC", "")
+            labels = {c.args[1]: c.args[5] for c in put.call_args_list}
+            self.assertEqual(labels["F --"], (153, 148, 143))
+            self.assertIn("R --" if gap == -128 else f"R {gap:+d}", labels)
+        route = tv.ROUTE.pack(10, 39, 0, 1, 100, 500)
+        f = tv.decode(packet(0x28, route + block, reason=4))
+        with patch.object(tv.cv2, "putText") as put:
+            tv.draw(f, "REPLAY", "")
+        labels = [c.args[1] for c in put.call_args_list]
+        self.assertIn("Latched cause   EXIT LOST", labels)
+        self.assertNotIn("Est gap mm", labels)
+        f = tv.decode(packet(0x08, block, reason=6))
+        with patch.object(tv.cv2, "putText") as put:
+            tv.draw(f, "REPLAY", "")
+        labels = [c.args[1] for c in put.call_args_list]
+        self.assertIn("STOP", labels)
+        self.assertNotIn("STOP   OK", labels)
+        with patch.object(tv.cv2, "putText") as put:
+            tv.draw(f, "NO DATA 1s", "")
+        labels = {c.args[1]: c.args[5] for c in put.call_args_list}
+        self.assertIn("STALE FRAME", labels)
+        self.assertEqual(labels["R +40"], (153, 148, 143))
+
+    def test_clearance_rejects_invalid_fields_and_recovers(self):
+        invalid = [tv.CLEARANCE.pack(0, 0, 0, 0, action, 4, both, risk)
+                   for action, both, risk in ((8, 2, 0), (0, 5, 0), (0, 1, 5))]
+        wire = b"".join(packet(0x09, block) for block in invalid + [bytes(10)])
+        st = tv.Stream()
+        [(raw, f)] = st.feed(wire + packet())
+        self.assertEqual(st.bad, 4)
+        self.assertIsNone(f[7].clearance)
+
+    def test_stall_reasons_in_guard_and_csv(self):
+        route = tv.ROUTE.pack(10, 39, 0, 1, 100, 500)
+        for reason, name in ((13, "LEFT STALL"), (14, "RIGHT STALL"), (15, "BOTH STALLED")):
+            with self.subTest(reason=reason):
+                wire = packet(0x20, route, n=24, reason=reason)
+                [(raw, f)] = tv.Stream().feed(wire)
+                self.assertEqual(raw, wire)
+                self.assertEqual(f[5][9], reason)
+                self.assertEqual(f[7].guard, (0, 100, reason))
+                self.assertEqual(tv.csv_row(f, 0)[9], reason)
+                with patch.object(tv.cv2, "putText") as put:
+                    tv.draw(f, "REPLAY", "")
+                labels = [c.args[1] for c in put.call_args_list]
+                self.assertIn("STOP LATCHED", labels)
+                self.assertIn("Latched cause   " + name, labels)
+        self.assertEqual(tv.REASONS[11:13], ("LINE CONFIRM", "WHEEL OVERRUN"))
+        with self.assertRaises(ValueError):
+            tv.decode(packet(reason=16))
+
     def test_guard_keeps_first_received_cause_and_current_points(self):
         def wire(fid, reason, state=10):
             return packet(0x20, tv.ROUTE.pack(state, 39, 0, 1, 100, 500),
@@ -62,8 +154,11 @@ class ViewerTests(unittest.TestCase):
                 self.assertEqual(data, raw)
                 self.assertEqual(f[7].timing, times)
                 self.assertEqual(f[7].timing.control_us, 98)
-                self.assertEqual(tv.csv_row(f, 0)[-4:], list(times))
-                self.assertEqual(tv.CSV_FIELDS[-4:], ["detect_us", "route_us", "work_us", "control_us"])
+                start = tv.CSV_FIELDS.index("detect_us")
+                self.assertEqual(tv.csv_row(f, 0)[start:start+4], list(times))
+                self.assertEqual(tv.CSV_FIELDS[start:start+4], ["detect_us", "route_us", "work_us", "control_us"])
+                self.assertIsNone(f[7].clearance)
+                self.assertEqual(tv.csv_row(f, 0)[-8:], [None] * 8)
                 if mode & 0x20:
                     self.assertEqual(f[7].route.flags, 63)
                 self.assertEqual(np.count_nonzero(f[-1]), 1)
@@ -240,7 +335,8 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual(len(f[7]), 5)
             self.assertIsNone(f[7].route)
             self.assertIsNone(f[7].timing)
-            self.assertEqual(tv.csv_row(f, 0)[-16:], [None] * 16)
+            self.assertIsNone(f[7].clearance)
+            self.assertEqual(tv.csv_row(f, 0)[tv.CSV_FIELDS.index("map_state"):], [None] * 24)
 
     def test_route_jump_and_both_image_encodings(self):
         # 0x80 jump fields precede the new route block.
@@ -257,14 +353,16 @@ class ViewerTests(unittest.TestCase):
                 self.assertEqual(np.count_nonzero(f[-1]), 1)
                 row = tv.csv_row(f, 1.0)
                 self.assertEqual(len(row), len(tv.CSV_FIELDS))
-                self.assertEqual(row[-10:-4], [8, 45, 3, 11, 1329, 261])
-                self.assertEqual(row[-4:], [None] * 4)
+                start = tv.CSV_FIELDS.index("route_state")
+                self.assertEqual(row[start:start+6], [8, 45, 3, 11, 1329, 261])
+                self.assertEqual(row[tv.CSV_FIELDS.index("detect_us"):], [None] * 12)
                 self.assertEqual(tv.draw(f, "TEST", "").shape, (596, 1090, 3))
 
     def test_old_map_points(self):
         f = tv.decode(packet(0x40, bytes((2, 24, 9, 80, 0x89, 0x03, 100, 1, 80, 40))))
         self.assertIsNone(f[7].route)
-        self.assertEqual(tv.csv_row(f, 0)[-16:-10], [2, 24, 9, 80, 905, 100])
+        start = tv.CSV_FIELDS.index("map_state")
+        self.assertEqual(tv.csv_row(f, 0)[start:start+6], [2, 24, 9, 80, 905, 100])
         self.assertEqual(f[7].legacy_map[-1].tolist(), [[80, 40]])
         tv.draw(f, "REPLAY", "")
 

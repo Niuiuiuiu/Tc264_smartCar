@@ -61,6 +61,16 @@ def verify(exe, path):
         raise ValueError("Expected the complete 20261229_175511 recording with four starts")
 
     state, status, reason, u, v, white, omega, lock, flags = range(9)
+    # A near strip must be measurable on the recorded long straights.
+    # These sampled wheel speeds cannot certify actual under-tyre clearance.
+    samples = 0
+    for run in runs:
+        straight = [f for f in run if f[7].route.visit == 3
+                    and 85 <= f[7].route.progress_cm <= 205]
+        rows = replay(exe, straight, "straight", straight[0][0], straight[-1][0])
+        assert all(r[status] and not r[reason] and r[white] == 1 for r in rows.values())
+        samples += len(rows)
+    print(f"PASS  Axle geometry, lost history, near strip on {samples} straight frames")
     bend = replay(exe, runs[1], "track", 1021, 1035)
     for fid, r in bend.items():
         assert r[state] == 1 and r[status] and not r[reason] and int(r[flags]) & 16, fid

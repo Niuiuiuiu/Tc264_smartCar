@@ -1,0 +1,58 @@
+/* Reuse only the host I/O and hardware stubs from the TC01 stop tests. */
+#define main replay_stops_main
+#include "replay_stops.c.in"
+#undef main
+
+int main(void)
+{
+#ifdef _WIN32
+    _setmode(_fileno(stdin),_O_BINARY);
+#endif
+    ipm_init();
+    observation_t f;
+    while (fread(&f,sizeof f,1,stdin))
+    {
+        int visit=getchar();
+        uint8_t xy[PATH_CAPACITY][2];
+        assert(visit>=0 && f.n<=PATH_CAPACITY && fread(xy,2,f.n,stdin)==f.n);
+        assert(fread(frame_copy,1,sizeof frame_copy,stdin)==sizeof frame_copy);
+        for (unsigned i=0;i<f.n;++i)
+            points[i]=(line_point_t){xy[i][0],xy[i][1]};
+
+        /* Each image stands alone. Missing encoder intervals are not filled. */
+        route_reset();
+        rm.valid=1;
+        rm.visit=visit;
+        rm.hits=f.hits;
+        rm.ms=f.tick/100000U;
+        rm.flags=RM_ODOM;
+        line_follow_setpoint_t next={.status=PURE_PURSUIT_TRACK};
+        next.diag.pixel_count=f.n;
+        next.diag.ground_count=build_ground_path(f.n);
+        next.diag.exit_mask=f.mask;
+        next.diag.wide_rejects=f.wide;
+        next.diag.junction_x_m=f.junction;
+        if (visit==41)
+        {
+            rm.state=RM_SQUARE_LOOP;
+            sq_state.phase=SQ_LOOP;
+            sq_state.crossed=1;
+            sq_loop(&next);
+        }
+        else
+        {
+            rm.state=RM_TRACK;
+            rm.flags|=RM_LINE;
+            assert(rm_line_command(&next,&next.command));
+        }
+        clearance_update(&next);
+        pure_pursuit_command_t c=next.command;
+        assert(c.target_vel>0 && next.status==PURE_PURSUIT_TRACK && !next.diag.reason);
+        assert(isfinite(c.target_omega) && c.aim_x>0);
+        float k=c.target_omega/c.target_vel;
+        float ratio=fabsf(k)*CAR_EFFECTIVE_TRACK_WIDTH_M*.5f;
+        printf("%u %.4f %.4f %.4f %.4f %d\n", f.id,k,(1-ratio)/(1+ratio),
+               c.aim_x,c.aim_y,sq_pixel(c.aim_x,c.aim_y));
+    }
+    return 0;
+}

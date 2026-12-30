@@ -19,6 +19,8 @@ enum {
  * The camera can lose the tape well before this happens. */
 #define SQ_TAIL_ARM_M         0.200f
 #define SQ_TAIL_MARGIN_M      0.032f
+#define SQ_TAIL_FIX_M         0.120f
+#define SQ_TAIL_MAX_FIX_M     0.055f
 #define SQ_TAIL_TIME_MS       900U
 #define SQ_STUB_LENGTH_M      0.130f
 #define SQ_MAX_CAPS           12U
@@ -31,10 +33,10 @@ typedef struct {
     float trip, turn;             /* Since first straight-through confirmation. */
     float dx, dy, angle, length;  /* Endpoint and white-strip tangent in car frame. */
     float missing;
-    float tail_budget;            /* Set once. A fleck cannot renew the budget. */
+    float tail_budget;            /* At most one bounded close-range visual fix. */
     float tail_trip;              /* Last centimetre of encoder progress. */
     uint32_t tail_ms, motion_ms;
-    uint8_t return_bar, right_seen;
+    uint8_t return_bar, right_seen, tail_fix_pending;
     uint32_t right_ms;
     float right_trip, right_turn;
     pure_pursuit_command_t right_cmd;
@@ -449,6 +451,63 @@ static uint8_t sq_last_right(line_follow_setpoint_t *next, uint32_t now)
     return 1U;
 }
 
+/* A 160 mm preview can hit the far arm while the apex is still 130 mm
+ * away. With a stopped inside wheel the nominal turning radius is only
+ * 62 mm. Follow the incoming tape until about 95 mm from a measured L.
+ * No map-based timing or persistent steering latch is used here. */
+static int route_elbow_approach(line_follow_setpoint_t *next, int square)
+{
+    pure_pursuit_command_t *cmd=&next->command;
+    unsigned n=next->diag.pixel_count;
+    if (n>next->diag.ground_count) n=next->diag.ground_count;
+    if (n<9U || next->status!=PURE_PURSUIT_TRACK || next->diag.exit_mask ||
+        next->diag.junction_x_m>0.0f || next->diag.jump_state || next->diag.locked_exit ||
+        !(cmd->target_vel>0.0f) || fabsf(cmd->aim_y)<.024f) return 0;
+    const ipm_ground_point_t *p=ground_path;
+    if (p[0].x>.078f || fabsf(p[0].y)>.039f) return 0;
+    int side=cmd->aim_y>0.0f ? 1 : -1;
+    if (square && side>0) return 0;
+    /* Fit two connected arms. Skip the rounded sample at the join.
+     * The outgoing arm must be approximately normal to the approach. */
+    for (unsigned i=3U; i+5U<n && i<=12U; ++i)
+    {
+        float dx=p[i].x-p[0].x, dy=p[i].y-p[0].y;
+        if (dx<.022f || fabsf(dy)>.44f*dx) continue;
+        if (p[i].x>.167f) break;
+        float m=dy/dx, b=p[0].y-m*p[0].x;
+        unsigned j;
+        for (j=1U; j<=i; ++j)
+            if (p[j].x<=p[j-1U].x || fabsf(p[j].y-m*p[j].x-b)>.0055f) break;
+        if (j<=i) continue;
+        ipm_ground_point_t a=p[i+2U], z=p[i+5U];
+        float span=z.y-a.y;
+        if (side*span<.024f || side*(a.y-p[i].y)<.008f ||
+            fabsf(z.x-a.x+m*span)>.36f*fabsf(span)) continue;
+        float k=(z.x-a.x)/span, c=a.x-k*a.y;
+        for (j=i+1U; j<=i+5U; ++j)
+        {
+            float u=p[j].x-p[j-1U].x, v=p[j].y-p[j-1U].y;
+            if (u*u+v*v>.042f*.042f || side*v<-.004f ||
+                (j>i+1U && fabsf(p[j].x-k*p[j].y-c)>.006f)) break;
+        }
+        if (j<=i+5U) continue;
+        float x=(c+k*b)/(1.0f-k*m), y=m*x+b;
+        if (x<.095f || x>.169f || x<p[i].x-.008f || x>p[i].x+.036f ||
+            fabsf(y)>.042f || side*(z.y-y)<.038f || side*(cmd->aim_y-y)<.016f ||
+            sq_pixel(x,y)!=1 || sq_pixel(x+.035f,y+.035f*m)!=0 ||
+            sq_pixel(x-k*side*.035f,y-side*.035f)!=0) continue;
+        /* Limit the entry correction without moving the aim off the tape. */
+        float lim=1.85f*x*x;
+        float ay=fmaxf(-lim,fminf(lim,y));
+        if (sq_pixel(x,ay)!=1) ay=y;
+        if (fabsf(ay)>.5f*5.5f*(x*x+ay*ay)) continue;
+        *cmd=route_aim(fminf(cmd->target_vel,.30f),x,ay);
+        next->diag.clearance.action|=CL_AIM;
+        return 1;
+    }
+    return 0;
+}
+
 /* Ordinary corner tracking is available only after the crossing. */
 static void sq_loop(line_follow_setpoint_t *next)
 {
@@ -459,9 +518,14 @@ static void sq_loop(line_follow_setpoint_t *next)
         pure_pursuit_state_t local = {0};
         cfg.cruise_speed_mps = cfg.junction_speed_mps = SQ_LOOP_SPEED_MPS;
         cfg.lookahead_m = SQ_LOOP_LOOKAHEAD_M;
-        if (sq_right_bend(next, &cmd) ||
-            pure_pursuit_update(&local, &cfg, ground_path, next->diag.ground_count, NULL, &cmd))
+        if (sq_right_bend(next, &cmd))
             next->command = cmd;
+        else if (pure_pursuit_update(&local, &cfg, ground_path, next->diag.ground_count, NULL, &cmd))
+        {
+            next->command = cmd;
+            if (sq_state.crossed && !sq_state.confirm && !sq_state.right_seen)
+                (void)route_elbow_approach(next,1);
+        }
     }
 }
 
@@ -522,11 +586,23 @@ static void sq_score_cap(float x, float y, sq_tip_t *best)
             int nv = (v0 == 1) + (v1 == 1) + (v2 == 1) + (v3 == 1);
             if (nv < 2 || (nv < 3 && v0 >= 0 && v2 >= 0))
                 continue;
-            /* Weak transverse evidence must cover both sides and agree
-             * with the heading after three clockwise corners. */
-            if (nv == 2 && ((v0 != 1 && v1 != 1) || (v2 != 1 && v3 != 1) ||
-                fabsf(sq_state.turn + angle + 4.712389f) > .70f))
-                continue;
+            /* A very oblique return can hide the near arm below the
+             * frame. Only accept the other arm if BOTH near samples are
+             * outside the image, not black. Require a full cap, the mapped
+             * length, a long perpendicular arm and a matching final yaw.
+             * The ordinary two-frame confirmation still applies. */
+            if (nv == 2)
+            {
+                uint8_t cropped = v0 == 1 && v1 == 1 && v2 < 0 && v3 < 0 &&
+                    n == 5 && j >= 11 && j <= 15 && y < -.025f &&
+                    angle < -.15f && sq_state.crossed && sq_state.trip >= .54f &&
+                    sq_state.turn < -3.45f &&
+                    sq_pixel(bx - si * .095f, by + co * .095f) == 1 &&
+                    sq_pixel(bx - si * .120f, by + co * .120f) == 1;
+                if ((!cropped && ((v0 != 1 && v1 != 1) || (v2 != 1 && v3 != 1))) ||
+                    fabsf(sq_state.turn + angle + 4.712389f) > .70f)
+                    continue;
+            }
             float err = .5f * (5 - n) + .4f * (4 - nv) +
                         5.0f * fabsf(length - SQ_STUB_LENGTH_M) + .4f * fabsf(angle - bearing);
             if (err < best->error)
@@ -735,6 +811,8 @@ static void sq_start_tail(uint32_t now_ms)
     sq_state.motion_ms = sq_state.tail_ms = now_ms;
     sq_state.tail_trip = sq_state.trip;
     sq_state.tail_budget = sq_state.dx + SQ_TAIL_MARGIN_M;
+    sq_state.tail_fix_pending = !sq_state.return_bar && !sq_state.lost_frames &&
+                                sq_state.tracked >= 4U && sq_state.dx > SQ_TAIL_FIX_M;
 }
 
 /* Only the confirmed RETURN exit can arm this last stretch. Keep the
@@ -777,6 +855,24 @@ static void sq_drive_tip(line_follow_setpoint_t *next, uint8_t seen, uint32_t no
         {
             sq_stop(next, STOP_EXIT_LOST);
             return;
+        }
+        /* An oblique, still-visible cap can move relative to the encoder
+         * estimate while the inside wheel restarts. At 12 cm, use one
+         * close-range measurement before the camera blind zone. Require
+         * uninterrupted tracking since arming. Never renew the timer or
+         * rescue an exhausted budget, missing cap or crossbar-only lock. */
+        if (sq_state.tail_fix_pending)
+        {
+            if (!seen || sq_state.lost_frames) sq_state.tail_fix_pending=0U;
+            else if (sq_state.dx <= SQ_TAIL_FIX_M)
+            {
+                sq_state.tail_fix_pending=0U;
+                if (sq_state.tracked >= 8U && sq_state.dx > .080f &&
+                    fabsf(sq_state.angle) < .52f && fabsf(sq_state.dy) < .045f &&
+                    fabsf(e) < .055f && sq_state.tail_budget > 0.0f)
+                    sq_state.tail_budget=fminf(sq_state.dx+SQ_TAIL_MARGIN_M,
+                                                sq_state.tail_budget+SQ_TAIL_MAX_FIX_M);
+            }
         }
         if (s <= 0.0f || sq_state.dx <= 0.0f)
         {
@@ -928,6 +1024,23 @@ static void route_square_update(line_follow_setpoint_t *next, float ds_m, float 
         ++sq_state.lost_frames;
     }
     sq_drive_tip(next, tip.support, now_ms);
+    /* The stopped inside wheel needs time to restart after the third
+     * clockwise bend. Damp the remaining yaw as the measured cap centres.
+     * Retain the measured aim, exit limits and all blind-tail commands. */
+    if (sq_state.phase == SQ_LOCKED && next->status != PURE_PURSUIT_STOP &&
+        tip.support && sq_state.tracked >= 2U && sq_state.dx > .085f &&
+        sq_state.dx < .240f && fabsf(sq_state.dy) < .110f &&
+        fabsf(sq_state.angle) < .85f && dtheta_rad < -.012f &&
+        ds_m > 0.0f && next->command.target_vel > 0.0f)
+    {
+        float v = next->command.target_vel;
+        float k = next->command.target_omega / v;
+        /* At 50 Hz, compensate about 60 ms of yaw, bounded to keep
+         * the renewed two-wheel drive from pivoting the other way. */
+        float trim = fminf(2.75f,-6.0f*dtheta_rad/SQ_EXIT_LOOKAHEAD_M);
+        if (k < 2.5f)
+            next->command.target_omega = v * fminf(2.5f,k+trim);
+    }
 }
 
 #endif /* ROUTE_SQUARE_H_INCLUDED */

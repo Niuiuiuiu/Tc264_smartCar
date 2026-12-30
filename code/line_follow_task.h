@@ -43,8 +43,22 @@ typedef enum {
     STOP_CONTROL_TIMEOUT = 7,
     STOP_FINISH = 8,
     STOP_INVALID_PARAM = 9,
-    STOP_CAMERA_NOT_READY = 10
+    STOP_CAMERA_NOT_READY = 10,
+    /* Older TC01 recordings use 11 and 12 for other conditions. */
+    STOP_STALL_LEFT = 13,
+    STOP_STALL_RIGHT = 14,
+    STOP_STALL_BOTH = 15
 } line_follow_stop_reason_t;
+
+#if LINE_FOLLOW_ROUTE_ENABLE
+/* Signed millimetres, positive on the left. -128 means unobserved.
+ * Margins are measured to the inner tyre edges, positive inside. */
+typedef struct {
+    int8_t front_y, rear_y, front_gap, rear_gap;
+    uint8_t action;
+    uint16_t frames, both, risk;
+} line_clearance_t;
+#endif
 
 typedef struct {
     float left_target, left_speed, right_target, right_speed;
@@ -60,6 +74,9 @@ typedef struct {
     uint16_t route_progress_cm, route_age_ms;
     /* STM elapsed time, microseconds. Values saturate at 65535. */
     uint16_t detect_us, route_us, work_us, control_us;
+#if LINE_FOLLOW_ROUTE_ENABLE
+    line_clearance_t clearance;
+#endif
     float age_ms;  // Ê×Ö¡Ç°Îª -1
 } line_follow_diagnostics_t;
 

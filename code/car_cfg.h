@@ -14,6 +14,12 @@
 #define CAR_WHEEL_WIDTH_M            0.01550f  // 轮胎宽度，模型推定值。
 #define CAR_TRACK_WIDTH_M            (CAR_OVERALL_WIDTH_M - CAR_WHEEL_WIDTH_M) // 左右轮中心距，推算为 0.12450 m。
 
+/* Physical clearance between tyre inner faces. The skid correction
+ * below changes yaw odometry, never the space available to the tape. */
+#define CAR_TYRE_GAP_HALF_M       ((CAR_TRACK_WIDTH_M-CAR_WHEEL_WIDTH_M)*0.5f)
+#define CAR_TAPE_HALF_M           0.014f  // Approximate 27 mm stripe, round up.
+#define CAR_TAPE_RESERVE_M        0.010f  // Start correcting before an edge reaches a tyre.
+
 /* 四轮滑移转向的轮距修正：1.0 为初始值，需根据实车转角标定。 */
 #define CAR_TRACK_WIDTH_SCALE        1.0f
 #define CAR_EFFECTIVE_TRACK_WIDTH_M  (CAR_TRACK_WIDTH_M * CAR_TRACK_WIDTH_SCALE)  //有效轮距
@@ -30,8 +36,11 @@
 /* Wheel targets per 10 ms. Zero is reserved for stops and the inside
  * wheel of a tight bend. Keep the outer wheel within the speed envelope. */
 #define CAR_DRIVE_MIN_COUNTS_10MS    120.0f
-#define CAR_DRIVE_CRUISE_COUNTS_10MS 250.0f  // Straight-line centre speed before steering.
-#define CAR_DRIVE_MAX_COUNTS_10MS    250.0f
+#define CAR_DRIVE_CRUISE_COUNTS_10MS 210.0f  // Straight-line centre speed before steering.
+#define CAR_DRIVE_MAX_COUNTS_10MS    220.0f
+#define CAR_PIVOT_RESTART_S          0.060f  // Only on release of a stopped inside wheel.
+#define CAR_PIVOT_RESTART_COUNTS     40.0f   // End assistance as soon as it is turning.
+#define CAR_PIVOT_ENTER_RATIO         0.40f  // Inner/outer wheel speed ratio.
 
 #define CAR_ENCODER_MAX_COUNTS_PER_DT  30000.0f  // 编码器每dt的最大脉冲数
 

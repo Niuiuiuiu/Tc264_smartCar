@@ -10,6 +10,7 @@ typedef struct{
     float target_speed;
     float ff_run;   //不存方向
     float ff_start;
+    float pivot_restart_s;  // Remaining after a pivot, zero in normal operation.
     float ff_slope;       // 中速补偿斜率，0 沿用原曲线
     float feedforward;    // 带方向的前馈 PWM
     float integral_alpha; // 本周期积分增量系数

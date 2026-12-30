@@ -2,6 +2,7 @@
 
 #if LINE_FOLLOW_ENABLE
 #include <string.h>
+#include <math.h>
 #include <stdlib.h>
 #include "IfxStm.h"
 #include "IfxStm_reg.h"
@@ -115,6 +116,51 @@ static pure_pursuit_command_t jump_command;
 #endif
 static uint32_t last_control_tick;
 static uint32_t timeout_ticks;
+
+/* ISR-owned. Only initialization clears a latched failure. The camera
+ * task may read the cause but never restart a wheel after a trip. */
+static volatile uint8_t drive_stall_reason;
+static uint32_t drive_period_ticks;
+static struct {
+    uint32_t left, right;
+    uint8_t was_left, was_right;
+} drive_watch;
+
+static void drive_watch_reset(void)
+{
+    memset(&drive_watch,0,sizeof(drive_watch));
+}
+
+static void drive_watch_sample(const line_follow_diagnostics_t *d, uint32_t elapsed)
+{
+    if (drive_stall_reason) return;
+    if (!drive_period_ticks || !elapsed || elapsed>=timeout_ticks || !d->frame_id ||
+        d->reason!=STOP_NONE || d->status==PURE_PURSUIT_STOP)
+    {
+        drive_watch_reset();
+        return;
+    }
+    /* Both request and measurement are counts for this control interval.
+     * Use two consecutive high requests: the feedback still describes
+     * the previous drive output on the first tick after a pivot. */
+    float scale=(float)elapsed/(float)drive_period_ticks;
+    uint8_t left=fabsf(d->left_target)>100.0f*scale;
+    uint8_t right=fabsf(d->right_target)>100.0f*scale;
+    drive_watch.left=left && drive_watch.was_left && fabsf(d->left_speed)<10.0f*scale ?
+        drive_watch.left+elapsed : 0U;
+    drive_watch.right=right && drive_watch.was_right && fabsf(d->right_speed)<10.0f*scale ?
+        drive_watch.right+elapsed : 0U;
+    drive_watch.was_left=left;
+    drive_watch.was_right=right;
+    /* 220 ms of simultaneous near-zero feedback or 500 ms on one wheel.
+     * A commanded zero clears only that wheel's timer. */
+    if (drive_watch.left>=22U*drive_period_ticks && drive_watch.right>=22U*drive_period_ticks)
+        drive_stall_reason=STOP_STALL_BOTH;
+    else if (drive_watch.left>=50U*drive_period_ticks)
+        drive_stall_reason=STOP_STALL_LEFT;
+    else if (drive_watch.right>=50U*drive_period_ticks)
+        drive_stall_reason=STOP_STALL_RIGHT;
+}
 static float tick_seconds;
 static uint8_t camera_ready; //	摄像头初始化是否成功
 
@@ -279,10 +325,23 @@ void line_image_tx_poll(void)
         packet[pos++] = (uint8_t)timing[j];
         packet[pos++] = (uint8_t)(timing[j] >> 8);
     }
+    /* Mode 0x08. Do not send structure padding on the wire. */
+    const line_clearance_t *c = &d->clearance;
+    packet[pos++] = (uint8_t)c->front_y;
+    packet[pos++] = (uint8_t)c->rear_y;
+    packet[pos++] = (uint8_t)c->front_gap;
+    packet[pos++] = (uint8_t)c->rear_gap;
+    packet[pos++] = c->action;
+    const uint16_t totals[] = {c->frames, c->both, c->risk};
+    for (unsigned j=0U; j<3U; ++j)
+    {
+        packet[pos++] = (uint8_t)totals[j];
+        packet[pos++] = (uint8_t)(totals[j] >> 8);
+    }
 #endif
     pos = encode_image(s,pos);
 #if LINE_FOLLOW_ROUTE_ENABLE
-    packet[18] |= 0x20U | 0x10U;
+    packet[18] |= 0x20U | 0x10U | 0x08U;
 #endif
     if (d->jump_state) packet[18] |= 0x80U;
     __dsync();
@@ -532,6 +591,9 @@ void line_follow_task_init(void)
 {
     uint32_t frequency = IfxStm_getFrequency(&MODULE_STM0);
 
+    drive_watch_reset();
+    drive_stall_reason = STOP_NONE;
+    drive_period_ticks = frequency/100U;
     applied = (line_follow_diagnostics_t){0};
     setpoint = (line_follow_setpoint_t){.command = {0}};
     frame_id = lost_frames = 0U;
@@ -849,9 +911,22 @@ void line_follow_task_control_tick(void)
         }
     }
 #endif
-    if (!camera_ready || elapsed == 0U || elapsed >= timeout_ticks ||
+    /* Apply a newly detected stall on the next tick via the usual stop
+     * branch. Do not clear the same encoder twice in one control period. */
+    uint8_t stalled=drive_stall_reason;
+    if (stalled || !camera_ready || elapsed == 0U || elapsed >= timeout_ticks ||
         setpoint.status == PURE_PURSUIT_STOP || now - setpoint.frame_tick >= timeout_ticks)
     {
+        drive_watch_reset();
+        if (stalled)
+        {
+            d.reason=(line_follow_stop_reason_t)stalled;
+            d.status=PURE_PURSUIT_STOP;
+            d.left_target=d.right_target=0.0f;
+#if LINE_FOLLOW_ROUTE_ENABLE
+            d.route_state=RM_GUARD;
+#endif
+        }
         chassis_stop();
         setpoint.status = PURE_PURSUIT_STOP;
         if (d.reason == STOP_NONE) d.reason = STOP_INVALID_PARAM;
@@ -872,6 +947,7 @@ void line_follow_task_control_tick(void)
         d.right_target = -motor_right.target_speed;
         d.left_speed = (float)motor_left.info.speed;
         d.right_speed = -(float)motor_right.info.speed;
+        drive_watch_sample(&d,elapsed);
     }
 #if LINE_FOLLOW_ROUTE_ENABLE
     /* These two samples are already signed forward-positive. Never read or
