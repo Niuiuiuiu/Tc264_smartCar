@@ -26,176 +26,20 @@ static void check_drive(void)
     assert(motor_left.target_speed==120 && motor_right.target_speed==-120);
     for (int i=0; i<40; ++i)
         chassis_ctrl(CAR_DRIVE_CRUISE_COUNTS_10MS*unit,0.0f,.01f);
-    assert(CAR_DRIVE_CRUISE_COUNTS_10MS==210 && CAR_DRIVE_MAX_COUNTS_10MS==220);
-    assert(fabsf(motor_left.target_speed-210)<.001f && fabsf(motor_right.target_speed+210)<.001f);
+    assert(fabsf(motor_left.target_speed-250)<.001f && fabsf(motor_right.target_speed+250)<.001f);
     chassis_ctrl(.30f,.05f,.01f);
     assert(motor_left.target_speed==120 && -motor_right.target_speed<130);
     for (int sign=-1; sign<=1; sign+=2)
     {
         for (int i=0; i<40; ++i) chassis_ctrl(550*unit,sign*2.0f,.01f);
         float left=motor_left.target_speed, right=-motor_right.target_speed;
-        assert((sign>0 ? right : left)==220 && fminf(left,right)>=120);
+        assert((sign>0 ? right : left)==250 && fminf(left,right)>=120);
         chassis_ctrl(.10f,sign*2.0f,.01f);
         assert((sign>0 ? motor_left.target_speed : motor_right.target_speed)==0);
         assert((sign>0 ? -motor_right.target_speed : motor_left.target_speed)==120);
-        assert(!motor_left.pivot_restart_s && !motor_right.pivot_restart_s);
-        chassis_ctrl(.30f,0.0f,.01f);
-        assert((sign>0 ? motor_left.pivot_restart_s : motor_right.pivot_restart_s)==CAR_PIVOT_RESTART_S);
-        assert((sign>0 ? motor_right.pivot_restart_s : motor_left.pivot_restart_s)==0);
         chassis_stop();
-        assert(!motor_left.pivot_restart_s && !motor_right.pivot_restart_s);
         assert(motor_left.target_speed==0 && motor_right.target_speed==0);
     }
-}
-
-/* Direct counter and latch checks. Recorded telemetry is subsampled. */
-static void check_stall(void)
-{
-    drive_period_ticks=1000000U;
-    timeout_ticks=10000000U;
-    line_follow_diagnostics_t d={.frame_id=1,.status=PURE_PURSUIT_TRACK,
-        .left_target=120,.right_target=100,.right_speed=0};
-
-    /* The first feedback after a new command belongs to the prior command.
-     * A pivot resets the inner counter and motion breaks a near-stall. */
-    for (int i=0;i<50;++i) drive_watch_sample(&d,drive_period_ticks);
-    assert(!drive_stall_reason && drive_watch.left==49000000U && !drive_watch.right);
-    d.left_target=0;
-    drive_watch_sample(&d,drive_period_ticks);
-    assert(!drive_watch.left && !drive_watch.was_left);
-    d.left_target=120;
-    for (int i=0;i<50;++i) drive_watch_sample(&d,drive_period_ticks);
-    d.left_speed=-10;
-    drive_watch_sample(&d,drive_period_ticks);
-    assert(!drive_stall_reason && !drive_watch.left);
-    d.left_speed=9;
-    for (int i=0;i<50;++i) drive_watch_sample(&d,drive_period_ticks);
-    assert(drive_stall_reason==STOP_STALL_LEFT);
-
-    drive_watch_reset();
-    drive_stall_reason=STOP_NONE;
-    d.left_target=0;
-    d.right_target=240; /* Counts scaled to a 20 ms interval. */
-    d.right_speed=19;
-    for (int i=0;i<25;++i) drive_watch_sample(&d,2*drive_period_ticks);
-    assert(!drive_stall_reason && drive_watch.right==48000000U);
-    drive_watch_sample(&d,2*drive_period_ticks);
-    assert(drive_stall_reason==STOP_STALL_RIGHT);
-
-    drive_watch_reset();
-    drive_stall_reason=STOP_NONE;
-    d.left_target=d.right_target=120;
-    d.left_speed=d.right_speed=0;
-    for (int i=0;i<22;++i) drive_watch_sample(&d,drive_period_ticks);
-    assert(!drive_stall_reason && drive_watch.left==21000000U && drive_watch.right==21000000U);
-    drive_watch_sample(&d,timeout_ticks);
-    assert(!drive_watch.left && !drive_watch.right);
-    for (int i=0;i<23;++i) drive_watch_sample(&d,drive_period_ticks);
-    assert(drive_stall_reason==STOP_STALL_BOTH);
-
-    /* Even if a new camera setpoint races the trip, the ISR stops both
-     * motors, reports one event, and does not restart on later frames. */
-    route_reset();
-    rm.valid=1;
-    line_follow_setpoint_t next={.status=PURE_PURSUIT_TRACK,.command={.25f,0,.16f,0}};
-    tick_seconds=1e-8f;
-    camera_ready=1;
-    for (unsigned i=1;i<=2;++i)
-    {
-        MODULE_STM0=i*drive_period_ticks;
-        next.frame_tick=MODULE_STM0;
-        next.diag.frame_id=i;
-        setpoint=next;
-        line_follow_task_control_tick();
-        assert(applied.reason==STOP_STALL_BOTH && applied.stop_events==1);
-        assert(!applied.status && !applied.left_target && !applied.right_target);
-        assert(!motor_left.target_speed && !motor_right.target_speed);
-    }
-    route_publish(&next);
-    assert(rm.state==RM_GUARD && rm.reason==STOP_STALL_BOTH);
-    assert(next.diag.reason==STOP_STALL_BOTH && !setpoint.status && !setpoint.command.target_vel);
-    MODULE_STM0=last_control_tick=drive_period_ticks=timeout_ticks=0;
-    tick_seconds=0;
-    camera_ready=0;
-    applied=(line_follow_diagnostics_t){0};
-    setpoint=(line_follow_setpoint_t){0};
-    drive_stall_reason=STOP_NONE;
-    drive_watch_reset();
-    route_reset();
-}
-
-/* Static sections at the two axle rows, no generated camera frames. */
-static void check_clearance(void)
-{
-    const float axle=.5f*CAR_WHEELBASE_M;
-    const cl_strip_t centre={{-.030f,0},{.030f,0},CAR_TAPE_HALF_M,0,0,1};
-    cl_cross_t front={0}, rear={0};
-    cl_cross(&centre,axle,&front);
-    assert(front.count==1 && !front.ambiguous && front.y==0);
-    assert(fabsf(front.gap-.0405f)<.00001f);
-    cl_cross(&centre,-.031f,&rear);
-    assert(!rear.count); /* No extrapolation past the measured segment. */
-
-    /* y=.02+.75x has a 1.25x wider footprint at each wheel row. */
-    cl_strip_t oblique={{-.020f,.005f},{.020f,.035f},.014f,0,0,1};
-    front=(cl_cross_t){0};
-    cl_cross(&oblique,axle,&front);
-    cl_cross(&oblique,-axle,&rear);
-    assert(front.count==1 && rear.count==1);
-    assert(fabsf(front.y-(.020f+.75f*axle))<.00001f);
-    assert(fabsf(rear.y-(.020f-.75f*axle))<.00001f);
-    assert(fabsf(front.gap-(.0545f-front.y-.0175f))<.00001f);
-    assert(front.gap<CAR_TAPE_RESERVE_M && rear.gap>CAR_TAPE_RESERVE_M);
-    cl_cross(&centre,axle,&front);
-    assert(front.ambiguous); /* Conflicting branches must not be averaged. */
-    assert(cl_gap_mm(-.0002f)==-1 && cl_gap_mm(.0002f)==0);
-    assert(cl_gap_mm(-.25f)==-127); /* Never alias the unknown marker. */
-
-    route_reset();
-    rm.valid=1;
-    line_follow_setpoint_t next={.status=PURE_PURSUIT_JUNCTION,
-        .command={.75f,-.75f,.16f,-.01f}};
-    next.diag.locked_exit=PURE_PURSUIT_EXIT_RIGHT;
-    line_clearance_t *d=&next.diag.clearance;
-    cl.history[0]=centre;
-    cl.active=1;
-    cl.cursor=1;
-    clearance_update(&next);
-    assert(d->front_y==0 && d->rear_y==0 && d->front_gap>0 && d->rear_gap>0);
-    assert(d->frames==1 && d->both==1 && !d->risk);
-    const float clear_speed=next.command.target_vel;
-    cl.history[0]=(cl_strip_t){{0,-.045f},{.030f,-.045f},.014f,0,0,1};
-    clearance_update(&next);
-    assert(d->front_y==-45 && d->front_gap<0 && d->front_gap!=CL_UNKNOWN);
-    assert(d->rear_y==CL_UNKNOWN && d->rear_gap==CL_UNKNOWN);
-    assert(d->frames==2 && d->both==1 && d->risk==1);
-    assert((d->action & CL_SLOW) && next.command.target_vel<clear_speed);
-    assert(fabsf(next.command.target_vel+next.command.target_omega)<.00001f);
-    assert(next.status==PURE_PURSUIT_JUNCTION && next.diag.locked_exit==PURE_PURSUIT_EXIT_RIGHT);
-    assert(!(d->action & CL_AIM) && next.command.target_vel>0 && next.command.target_omega<0);
-    assert(next.command.aim_x==.16f && next.command.aim_y==-.01f);
-
-    /* Discard stale measurements and measurements rotated past the limit. */
-    rm.ms=461;
-    cl.history[1]=centre;
-    cl.history[1].ms=rm.ms;
-    cl.history[1].rotation=1.11f;
-    clearance_update(&next);
-    assert(d->front_gap==CL_UNKNOWN && d->rear_gap==CL_UNKNOWN);
-    assert(d->frames==3 && d->both==1 && d->risk==1);
-    assert(!cl.history[0].valid && !cl.history[1].valid);
-    /* A timestamp crossing the unsigned wrap still gives a fresh reading. */
-    rm.ms=20;
-    cl.history[0]=centre;
-    cl.history[0].ms=UINT32_MAX-20U;
-    clearance_update(&next);
-    assert(d->both==2 && d->frames==4);
-    next.status=PURE_PURSUIT_STOP;
-    next.command=(pure_pursuit_command_t){0};
-    clearance_update(&next);
-    assert(!cl.history[0].valid && d->frames==4 && !d->action);
-    route_reset();
-    assert(!cl.frames && !cl.both && !cl.risk);
 }
 
 /* Boundary checks on a locked endpoint. No extra frames or inferred
@@ -230,6 +74,48 @@ static void check_tail(void)
     route_square_update(&next,.051f,0,30);
     assert(sq_state.phase==SQ_GUARD && next.diag.reason==STOP_INVALID_PARAM);
 
+    /* At a confirmed crossing only the unpaid remainder may be driven. */
+    sq_state=saved;
+    sq_state.tail_floor=.060f;
+    sq_state.trip=.045f;
+    sq_state.dx=.0f;
+    sq_drive_tip(&next,0,70);
+    assert(sq_state.phase==SQ_LOCKED && next.command.target_vel>0 &&
+           next.command.target_omega==0);
+    sq_state.trip=.060f;
+    sq_state.dx=-.015f;
+    sq_drive_tip(&next,0,110);
+    assert(sq_state.phase==SQ_FINISHED && !next.status && next.diag.reason==STOP_FINISH);
+    sq_state=saved;
+    sq_state.tail_floor=.060f;
+    sq_state.trip=.045f;
+    sq_state.dx=.0f;
+    sq_state.tail_budget=-.001f;
+    sq_drive_tip(&next,0,70);
+    assert(sq_state.phase==SQ_GUARD && !next.status && next.diag.reason==STOP_EXIT_LOST);
+    sq_state=saved;
+    sq_state.tail_floor=.060f;
+    sq_state.trip=.045f;
+    sq_state.dx=.0f;
+    sq_state.dy=.090f;
+    sq_drive_tip(&next,0,70);
+    assert(sq_state.phase==SQ_GUARD && !next.status && next.diag.reason==STOP_EXIT_LOST);
+
+    sq_state=saved;
+    sq_state.tail=0;
+    sq_state.dx=.16f;
+    sq_state.dy=-.047f;
+    sq_state.angle=-.48f;
+    sq_start_tail(50);
+    assert(sq_state.tail_budget>.210f && sq_state.tail_budget<=.16f+.032f+.025f);
+    float budget=sq_state.tail_budget;
+    sq_arm_tail(90,.16f,0);
+    assert(sq_state.tail_budget==budget && sq_state.tail_ms==50);
+    sq_state.lost_frames=1;
+    sq_state.tail=0;
+    sq_start_tail(90);
+    assert(fabsf(sq_state.tail_budget-.192f)<.00001f);
+
     /* Empty input for the entire mapped stub. Exercise the same publication
      * path as a frame with no line points, including the final stop latch. */
     route_reset();
@@ -262,6 +148,48 @@ typedef struct {
     uint8_t n, mask, wide, hits;
 } observation_t;
 
+/* Feed the actual 185749 reverse impulse into the ISR odometry logic.
+ * Reject a repeat even if a camera update has consumed the previous tick. */
+static void check_encoder(void)
+{
+    float saved_tick=tick_seconds;
+    uint32_t saved_timeout=timeout_ticks;
+    tick_seconds=1e-8f;
+    timeout_ticks=10000000U;
+    const uint32_t tick=1000000U;
+    line_follow_diagnostics_t d={.frame_id=686,.route_state=RM_TRACK,
+        .route_flags=RM_ODOM|RM_VISION|RM_LINE,.status=PURE_PURSUIT_TRACK,
+        .left_target=120,.right_target=129,.left_speed=-702,.right_speed=24};
+    route_reset();
+    route_control_sample(&d,tick);
+    assert(!rm_invalid && !rm_left && !rm_right && rm_encoder_cooldown);
+    route_begin_frame(tick);
+    assert(rm.valid && !rm.ds && !rm.da);
+    route_control_sample(&d,tick);
+    route_begin_frame(2*tick);
+    assert(!rm.valid);
+    for (unsigned k=0;k<6;++k)
+    {
+        route_reset();
+        line_follow_diagnostics_t bad=d;
+        if (k==0) bad.right_speed=-702;
+        if (k==1) bad.left_speed=-901;
+        if (k==2) bad.left_speed=702;
+        if (k==3) bad.exit_mask=5;
+        if (k==4) bad.route_state=RM_LOCK;
+        route_control_sample(&bad,k==5 ? 2*tick : tick);
+        assert(rm_invalid && !rm_left && !rm_right);
+    }
+    route_reset();
+    route_control_sample(&d,tick);
+    d.left_speed=104;
+    for (int i=0;i<10;++i) route_control_sample(&d,tick);
+    assert(!rm_invalid && !rm_encoder_cooldown && rm_left==1040 && rm_right==240);
+    tick_seconds=saved_tick;
+    timeout_ticks=saved_timeout;
+    route_reset();
+}
+
 static void check_stops(void)
 {
     const line_follow_stop_reason_t faults[] = {STOP_CAMERA_TIMEOUT, STOP_CONTROL_TIMEOUT,
@@ -277,8 +205,6 @@ static void check_stops(void)
         route_publish(&next);
         assert(rm.state==RM_GUARD && rm.reason==faults[k]);
         assert(setpoint.status==PURE_PURSUIT_STOP && setpoint.command.target_vel==0.0f);
-        assert(next.diag.clearance.front_gap==CL_UNKNOWN && next.diag.clearance.rear_gap==CL_UNKNOWN);
-        assert(!next.diag.clearance.frames && !next.diag.clearance.action);
         next.diag.reason=STOP_NONE;
         route_publish(&next);
         assert(rm.state==RM_GUARD && setpoint.status==PURE_PURSUIT_STOP);
@@ -293,16 +219,19 @@ int main(int argc, char **argv)
     assert(argc==2 && sizeof(observation_t)==24);
     ipm_init();
     check_drive();
-    check_stall();
-    check_clearance();
+    check_encoder();
     check_stops();
     check_tail();
     route_reset();
     unsigned track=!strcmp(argv[1],"track"), corner=!strcmp(argv[1],"corner");
-    unsigned bar=!strcmp(argv[1],"bar"), straight=!strcmp(argv[1],"straight");
-    if (straight)
-        rm_start(3,.86f-route_map[3].s);
-    else if (track)
+    unsigned bar=!strcmp(argv[1],"bar"), transverse=!strcmp(argv[1],"transverse");
+    unsigned check_start=!strcmp(argv[1],"longstart"), incoming=!strcmp(argv[1],"incoming");
+    unsigned rescanned=!strcmp(argv[1],"rescan"), route_clip=!strcmp(argv[1],"longroute");
+    if (check_start || incoming || rescanned || route_clip)
+    {
+        assert(rm.visit==3U && rm.state==RM_TRACK && fabsf(rm.s-route_map[3].s)<.0001f);
+    }
+    else if (track || transverse)
         rm_start(26,.05f); /* This clip has zero map hits. No global pose replay. */
     else if (corner)
     {
@@ -328,6 +257,13 @@ int main(int argc, char **argv)
         uint8_t coords[PATH_CAPACITY][2];
         assert(f.n<=PATH_CAPACITY && fread(coords,2,f.n,stdin)==f.n);
         assert(fread(frame_copy,1,sizeof frame_copy,stdin)==sizeof frame_copy);
+        if (route_clip)
+        {
+            /* The return fork code also needs junction_result.center,
+             * which is not included in the coordinate list in a TC01. */
+            line_detect(frame_copy,points,PATH_CAPACITY);
+            junction_detect(frame_copy);
+        }
         for (unsigned i=0;i<f.n;++i)
             points[i]=(line_point_t){coords[i][0],coords[i][1]};
         /* Integrate sampled feedback over the recorded STM interval. */
@@ -345,33 +281,94 @@ int main(int argc, char **argv)
         next.diag.junction_x_m=f.junction;
         next.status=f.n ? PURE_PURSUIT_TRACK : PURE_PURSUIT_STOP;
         next.diag.reason=f.n ? STOP_NONE : STOP_NO_LINE;
-        /* The production camera task has a local pursuit command before
-         * the square handler. A single point cannot use the two-point
-         * loop fit but still has that original, measured command. */
-        if (f.n==1 && next.diag.ground_count && rm.state==RM_SEEK)
+        if (check_start || route_clip)
         {
-            pure_pursuit_state_t local={0};
-            next.status=pure_pursuit_update(&local,&pursuit_cfg,ground_path,1U,NULL,&next.command);
-        }
-        if (straight || track)
-        {
-            if (straight)
+            /* Reuse the sampled wheel speeds and transmitted image sequence
+             * only for the initial approach on the long straight. */
+            rm.hits=0U; /* Cleared by route_begin_frame on the car. */
+            route_publish(&next);
+            if (check_start)
             {
-                cl_strip_t observed={0};
-                assert(f.hits>=5 && cl_observe(&next,&observed)>=3);
-                assert(observed.half_width>=CAR_TAPE_HALF_M && observed.half_width<.020f);
+                assert(rm.state==RM_TRACK && rm.visit==3U);
+                assert(next.status && !next.diag.reason);
             }
-            else assert(!f.hits);
+        }
+        else if (transverse || incoming || rescanned)
+        {
+            /* Re-extract from the actual pixels using the V13 detector.
+             * Only the visit, last aim and time since last sighting are
+             * seeded from the preceding transmitted observation. */
+            int visit=getchar(), u=getchar(), v=getchar(), age=getchar();
+            int lock=getchar();
+            assert(visit>=0 && visit<=31 && u>=0 && v>=0 && lock>=0 && age>0 && age<=100);
+            route_reset();
+            rm.valid=rm.seen=1U;
+            rm.visit=(uint8_t)visit;
+            rm.ms=(uint32_t)age;
+            rm.hits=f.hits;
+            assert(rm.hits<3U);
+            if (u<255) assert(ipm_uv_to_ground(u,v,&rm.last_aim)==IPM_OK);
+            size_t count=line_detect(frame_copy,points,PATH_CAPACITY);
+            junction_detect(frame_copy);
+            next.diag.pixel_count=(uint16_t)count;
+            next.diag.ground_count=build_ground_path(count);
+            next.diag.exit_mask=junction_result.exit_mask;
+            next.diag.wide_rejects=line_detect_wide_rejects();
+            next.diag.reason=count ? STOP_NONE : STOP_NO_LINE;
+            next.diag.locked_exit=(uint8_t)lock;
+            pure_pursuit_command_t cmd={0};
+            if (incoming || rescanned)
+            {
+                if (incoming)
+                {
+                    ipm_ground_point_t j;
+                    assert(junction_result.valid && ipm_point_to_ground(&junction_result.center,&j)==IPM_OK);
+                    next.diag.junction_x_m=j.x;
+                    assert(rm_before_fork(&next,&cmd));
+                    assert(cmd.aim_x<=j.x-.019f && sq_pixel(cmd.aim_x,cmd.aim_y)==1);
+                    line_follow_setpoint_t test=next;
+                    test.diag.junction_x_m=.090f;
+                    assert(!rm_before_fork(&test,&cmd));
+                    test=next;
+                    test.diag.pixel_count=2;
+                    assert(!rm_before_fork(&test,&cmd));
+                    rm.state=RM_HEX_IN;
+                    assert(!rm_before_fork(&next,&cmd));
+                    rm.state=RM_SQUARE_IN;
+                    assert(!rm_before_fork(&next,&cmd));
+                    rm.state=RM_TRACK;
+                    rm.ms=101;
+                    assert(!rm_before_fork(&next,&cmd));
+                    rm.ms=(uint32_t)age;
+                }
+                else assert(rm_rescan_bend(&next,&cmd));
+                rm_select_track(&next);
+                assert((rm.flags&RM_LINE) && rm.state==RM_TRACK && rm.visit==visit);
+                assert(next.status && !next.diag.reason && next.diag.locked_exit==lock);
+                if (incoming) assert(next.command.aim_x <= next.diag.junction_x_m-.019f);
+            }
+            else
+            {
+                assert(!rm_line_command(&next,&cmd) && !rm_rescan_bend(&next,&cmd));
+                assert(!rm_near_trace(&next,&cmd) && rm_crosswise_bend(&next,&cmd));
+                line_follow_setpoint_t fork=next;
+                fork.diag.exit_mask=PURE_PURSUIT_EXIT_STRAIGHT;
+                assert(!rm_crosswise_bend(&fork,&cmd));
+                fork=next;
+                fork.diag.locked_exit=PURE_PURSUIT_EXIT_RIGHT;
+                assert(!rm_crosswise_bend(&fork,&cmd));
+                rm.ms=81U;
+                assert(!rm_crosswise_bend(&next,&cmd));
+                rm.ms=(uint32_t)age;
+                rm_select_track(&next);
+                assert(rm.flags&RM_LINE);
+            }
+        }
+        else if (track)
+        {
+            assert(!f.hits);
             rm.hits=f.hits;
             rm_select_track(&next);
-            /* These clips enter after localization. Apply the same final
-             * clearance pass as route_publish() before checking the aim. */
-            const pure_pursuit_command_t before=next.command;
-            clearance_update(&next);
-            assert(next.command.target_vel<=before.target_vel);
-            assert(next.command.target_omega*before.target_omega>=0);
-            if (next.diag.clearance.action & CL_AIM)
-                assert(next.command.aim_x<before.aim_x && sq_pixel(next.command.aim_x,next.command.aim_y)==1);
         }
         else if (bar)
         {
@@ -392,27 +389,13 @@ int main(int argc, char **argv)
         }
         else
             route_publish(&next);
-        if (!bar)
-        {
-            const line_clearance_t *d=&next.diag.clearance;
-            assert(d->risk<=d->frames && d->both<=d->frames);
-            assert((d->front_y==CL_UNKNOWN)==(d->front_gap==CL_UNKNOWN));
-            assert((d->rear_y==CL_UNKNOWN)==(d->rear_gap==CL_UNKNOWN));
-            if (next.diag.locked_exit || (rm.flags & (RM_EXIT|RM_PREDICT)))
-                assert(!(d->action & CL_AIM));
-            if (next.status==PURE_PURSUIT_STOP)
-                assert(!d->action && d->front_gap==CL_UNKNOWN && d->rear_gap==CL_UNKNOWN);
-            else
-                assert(d->frames && next.command.target_vel>0.0f);
-        }
         float x=next.command.aim_x, y=next.command.aim_y, u=-1, v=-1;
         if (x>0) ipm_ground_to_uv(x,y,&u,&v);
-        printf("%u %u %u %u %.2f %.2f %d %.4f %u %u\n",f.id,(unsigned)rm.state,
+        printf("%u %u %u %u %.2f %.2f %d %.4f %u %u %.4f %.4f %.4f %.4f %u\n",f.id,(unsigned)rm.state,
             (unsigned)next.status,(unsigned)next.diag.reason,u,v,sq_pixel(x,y),
-            next.command.target_omega,(unsigned)next.diag.locked_exit,(unsigned)rm.flags);
+            next.command.target_omega,(unsigned)next.diag.locked_exit,(unsigned)rm.flags,
+            sq_state.tail_floor,sq_state.tail_budget,sq_state.dx,rm.s,(unsigned)rm.hits);
         prev=f;
     }
-    if (straight)
-        assert(cl.frames && cl.both && cl.both<cl.frames); /* First observation is ahead of the tyres. */
     return 0;
 }

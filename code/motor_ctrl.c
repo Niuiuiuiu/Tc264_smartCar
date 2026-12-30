@@ -28,7 +28,6 @@ void motor_ctrl_init(void){            //阻力较大电机以i项驱动为主 p太大速度曲线
                                         -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
     motor_left.ff_run = FFRUN_LEFT;
     motor_left.ff_start = FF_START_LEFT;
-    motor_left.pivot_restart_s = 0.0f;
     motor_left.ff_slope = LEFT_FF_SLOPE;
     motor_left.variable_i = LEFT_VARIABLE_I;
     motor_left.feedforward = 0.0f;
@@ -39,7 +38,6 @@ void motor_ctrl_init(void){            //阻力较大电机以i项驱动为主 p太大速度曲线
                                         -(float)PWM_DUTY_MAX, (float)PWM_DUTY_MAX, 1225.0f);
     motor_right.ff_run = FFRUN_RIGHT;
     motor_right.ff_start = FF_START_RIGHT;
-    motor_right.pivot_restart_s = 0.0f;
     motor_right.ff_slope = 0.0f;
     motor_right.variable_i = 0U;
     motor_right.feedforward = 0.0f;
@@ -106,28 +104,17 @@ void motor_ctrl(motor_ctrl_t *motor, float target_speed,float dt)
     motor->info.speed = (int16_t)speed;
 
     motor->target_speed = target_speed;
-    motor->feedforward = motor_calc_speed_feedforward(motor);
-    /* Use the actual encoder sample from this tick, never read it twice.
-     * The normal right start feedforward is 1070. The previously stationary
-     * wheel can need more torque after a pivot. Fade out by 40 counts,
-     * never retrigger from low feedback or assist an ordinary launch. */
-    if (motor->pivot_restart_s > 0.0f)
+    /* Preserve the raw measurement for diagnosis. Never let an invalid
+     * count become a large torque demand, even for a single control tick. */
+    if (fabsf(speed) > CAR_ENCODER_STEP_LIMIT)
     {
-        float sample = dt / .010f;
-        float fraction = fabsf(speed) / (CAR_PIVOT_RESTART_COUNTS * sample);
-        if (!(fraction < 1.0f) || fabsf(target_speed) < .90f*CAR_DRIVE_MIN_COUNTS_10MS*sample ||
-            dt > .020f || !isfinite(target_speed))
-            motor->pivot_restart_s = 0.0f;
-        else
-        {
-            float start = fmaxf(motor->ff_start,1200.0f);
-            float assist = start - (start - motor->ff_run)*fraction*fraction;
-            float magnitude = fmaxf(fabsf(motor->feedforward),assist);
-            motor->feedforward = target_speed > 0.0f ? magnitude : -magnitude;
-            motor->pivot_restart_s = fmaxf(0.0f,motor->pivot_restart_s - dt);
-            if (motor->pivot_restart_s < .0001f) motor->pivot_restart_s = 0.0f;
-        }
+        motor->feedforward = 0.0f;
+        motor->info.pwm_output = 0;
+        lib_pid_reset(&motor->pid);
+        drv_motor_set_duty(&motor->info, 0U);
+        return;
     }
+    motor->feedforward = motor_calc_speed_feedforward(motor);
     motor->integral_alpha = motor_integral_alpha(motor);
     pwm = lib_pid_ff_calc_scaled(&motor->pid, target_speed, (float)motor->info.speed,
         motor->feedforward, 0.0f, dt, motor->integral_alpha);

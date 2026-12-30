@@ -7,6 +7,7 @@
 
 /* Target magnitudes are normalized to a 10 ms encoder interval. A stopped
  * wheel is a separate mode: never ramp through an unusable low speed. */
+#define CHASSIS_PIVOT_ENTER       0.40f
 #define CHASSIS_PIVOT_LEAVE       0.47f
 #define CHASSIS_PIVOT_CONFIRM_S   0.025f
 #define CHASSIS_RISE_10MS         9.0f
@@ -31,7 +32,7 @@ static int chassis_pivot(int side, float ratio, float dt)
         motion.pending_s = 0.0f;
         return 0;
     }
-    if (ratio < CAR_PIVOT_ENTER_RATIO) request = side;
+    if (ratio < CHASSIS_PIVOT_ENTER) request = side;
     else if (ratio > CHASSIS_PIVOT_LEAVE) request = 0;
 
     if (request != motion.candidate) motion.pending_s = 0.0f;
@@ -61,7 +62,6 @@ void chassis_stop(void)
 {
     motion = (chassis_motion_t){0};
     motor_left.target_speed = motor_right.target_speed = 0.0f;
-    motor_left.pivot_restart_s = motor_right.pivot_restart_s = 0.0f;
     drv_motor_set_duty(&motor_left.info, 0U);
     drv_motor_set_duty(&motor_right.info, 0U);
     lib_pid_reset(&motor_left.pid);
@@ -96,15 +96,7 @@ void chassis_ctrl(float target_vel, float target_omega, float dt)
     const float floor_count = CAR_DRIVE_MIN_COUNTS_10MS;
     int reverse_inner = target_vel > 0.0f && (left < 0.0f || right < 0.0f);
     float ratio = reverse_inner ? 0.0f : lo / hi;
-    int old_pivot = motion.pivot;
     int pivot = chassis_pivot(side,ratio,dt);
-    if (pivot || target_vel <= 0.0f)
-        motor_left.pivot_restart_s = motor_right.pivot_restart_s = 0.0f;
-    else if (old_pivot)
-    {
-        motor_ctrl_t *inside = old_pivot < 0 ? &motor_left : &motor_right;
-        inside->pivot_restart_s = CAR_PIVOT_RESTART_S;
-    }
     if (pivot)
     {
         lo = 0.0f;
@@ -142,10 +134,6 @@ void chassis_ctrl(float target_vel, float target_omega, float dt)
         float drop = fmaxf(CHASSIS_FALL_10MS*interval,prev_low-lo);
         hi = fmaxf(hi,prev_high-drop);
     }
-    /* On the same turn avoid accelerating the outside wheel away from
-     * the stopped one while the latter is still breaking static friction. */
-    if (!pivot && (side < 0 ? motor_left.pivot_restart_s : motor_right.pivot_restart_s)>0.0f)
-        hi=fminf(hi,lo+30.0f);
     if (left == right) hi = lo;
     motion.low = lo;
     motion.high = hi;

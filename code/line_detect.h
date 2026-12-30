@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "zf_device_mt9v03x_double.h"
 
-#define LINE_WHITE_THRESHOLD 180
+#define LINE_WHITE_THRESHOLD 200
 #define LINE_DETECT_ROW_STEP 5
 
 

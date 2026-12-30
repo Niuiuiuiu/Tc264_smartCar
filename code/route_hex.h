@@ -12,15 +12,6 @@ typedef struct {
 
 static route_hex_state_t hx;
 
-static uint8_t rc_exit_axis(float *slope, float *offset)
-{
-    if (!hx.locked || !hx.corner || hx.hits<5U || fabsf(hx.angle)>.68f)
-        return 0U;
-    *slope=tanf(hx.angle);
-    *offset=hx.y-hx.x*(*slope);
-    return hx.hits;
-}
-
 static void route_hex_reset(void)
 {
     hx = (route_hex_state_t){0};

@@ -1,12 +1,11 @@
 #ifndef ROUTE_MEMORY_H_INCLUDED
 #define ROUTE_MEMORY_H_INCLUDED
 
-/* Private to line_follow_task.c. The control ISR only deposits wheel counts.
+/* Private to line_follow_task.c. The control ISR validates wheel counts.
  * Pose, route order and exit locks belong exclusively to the camera task. */
 #include <math.h>
 #include "car_cfg.h"
 #include "route_model.h"
-enum { CL_SLOW = 1, CL_AIM = 2, CL_PREVIEW = 4, CL_UNKNOWN = -128 };
 #include "route_square.h"
 #include "route_corner.h"
 #include "route_hex.h"
@@ -21,6 +20,7 @@ enum { RM_ODOM = 1, RM_EXIT = 2, RM_PREDICT = 4, RM_VISION = 8, RM_LINE = 16, RM
 
 static volatile int32_t rm_left, rm_right;
 static volatile uint8_t rm_invalid;
+static uint8_t rm_encoder_cooldown;  /* Only the control ISR decrements this. */
 static struct {
     float x, y, theta, s, ds, da, missed, anchor;
     uint8_t anchor_leg, hold_line;
@@ -36,18 +36,43 @@ static float rm_limit(float v, float limit)
     return fmaxf(-limit, fminf(limit, v));
 }
 
-#include "route_clearance.h"
-
 static void route_control_sample(const line_follow_diagnostics_t *d, uint32_t elapsed)
 {
     if (!d->frame_id) return;
     if (!elapsed || elapsed >= timeout_ticks ||
-        !(fabsf(d->left_speed) <= 600.0f && fabsf(d->right_speed) <= 600.0f) ||
+        !isfinite(d->left_speed) || !isfinite(d->right_speed) ||
         rm_left > 30000 || rm_left < -30000 || rm_right > 30000 || rm_right < -30000)
     {
         rm_invalid = 1U;
         return;
     }
+    /* Discard one isolated reverse impulse on a positively driven wheel
+     * with a current visual target. Repeated, bilateral and timing faults
+     * still invalidate the current interval and latch the route guard. */
+    if (fabsf(d->left_speed) > CAR_ENCODER_STEP_LIMIT ||
+        fabsf(d->right_speed) > CAR_ENCODER_STEP_LIMIT)
+    {
+        /* Blank both PWM outputs for this sample. chassis_stop() would
+         * clear the hardware counters a second time. Preserve raw TC01. */
+        drv_motor_set_duty(&motor_left.info,0U);
+        drv_motor_set_duty(&motor_right.info,0U);
+        float dt = (float)elapsed*tick_seconds;
+        int left = d->left_speed < -CAR_ENCODER_STEP_LIMIT;
+        float spike = left ? d->left_speed : d->right_speed;
+        float other = left ? d->right_speed : d->left_speed;
+        float target = left ? d->left_target : d->right_target;
+        if (!rm_invalid && !rm_encoder_cooldown && d->route_state == RM_TRACK &&
+            (d->route_flags & RM_VISION) && d->status == PURE_PURSUIT_TRACK &&
+            d->reason == STOP_NONE && !d->exit_mask && !d->locked_exit &&
+            dt >= .008f && dt <= .012f && target > 0.0f &&
+            spike < -CAR_ENCODER_STEP_LIMIT && spike >= -900.0f &&
+            fabsf(other) <= 350.0f)
+            rm_encoder_cooldown = 10U;
+        else
+            rm_invalid = 1U;
+        return;
+    }
+    if (rm_encoder_cooldown) --rm_encoder_cooldown;
     rm_left += (int32_t)d->left_speed;
     rm_right += (int32_t)d->right_speed;
 }
@@ -76,9 +101,9 @@ static void route_reset(void)
 {
     rm_left = rm_right = 0;
     rm_invalid = 0U;
+    rm_encoder_cooldown = 0U;
     memset(&rm, 0, sizeof(rm));
-    rm_start(0U, 0.0f);
-    clearance_reset();
+    rm_start(CAR_ROUTE_START_VISIT, 0.0f);
     route_hex_reset();
     route_corner_reset();
     route_square_reset();
@@ -303,7 +328,7 @@ static void rm_locate(void)
     /* A corner can cut across a vertex. With a poor fit, advance by
      * encoders instead of snapping to a nearby parallel step. A renewed
      * match may correct a corner but cannot jump multiple steps. */
-    if (rm.visit >= 11U && rm.visit <= 30U)
+    if (rm.visit >= 3U && rm.visit <= 31U)
     {
         if (rm.hits < 3U && rm.hold_line)
             best = rm.s + fmaxf(rm.ds,0.0f);
@@ -365,7 +390,7 @@ static float rm_line_speed(const line_follow_setpoint_t *next, size_t n, size_t 
         return normal;
 
     float clear = route_map[rm.visit+1U].s - rm.s;
-    /* 210 -> 120 at 14 counts/10 ms takes about 4 cm at the
+    /* 250 -> 120 at 14 counts/10 ms takes about 6 cm at the
      * commanded wheel speeds. Leave another 20 cm for corner entry. */
     const float slow_m = .20f, full_m = .46f;
     /* Do not give a burst of throttle between successive short corners. */
@@ -407,11 +432,13 @@ static float rm_line_speed(const line_follow_setpoint_t *next, size_t n, size_t 
 static uint8_t rm_line_command(const line_follow_setpoint_t *next,
                                pure_pursuit_command_t *cmd)
 {
-    /* A weak model fit inside the loop may be bridged by a real near
-     * trace. Leave normal fits alone and never let it choose a fork. */
-    uint8_t loop = rm.state == RM_HEX_LOOP && rm.visit >= 34U &&
+    /* A weak fit on the approach or in the loop may still have a
+     * single, well observed near strip. Never select a branch here. */
+    uint8_t loop = (rm.state == RM_HEX_IN ||
+                    (rm.state == RM_HEX_LOOP && rm.visit >= 34U)) &&
                    rm.hits < 3U && !hx.candidate && !hx.locked &&
-                   next->diag.pixel_count >= 8U && !next->diag.exit_mask;
+                   next->diag.pixel_count >= 8U && !next->diag.exit_mask &&
+                   !next->diag.locked_exit && next->diag.junction_x_m < 0.0f;
     if ((!loop && (rm.state != RM_TRACK || rm.visit >= 32U)) ||
         (next->diag.junction_x_m > 0.0f &&
          (rm.state != RM_TRACK || next->diag.junction_x_m < .21f)) || next->diag.jump_state ||
@@ -435,7 +462,7 @@ static uint8_t rm_line_command(const line_follow_setpoint_t *next,
         if (x >= .19f) break;
     }
     if (used < 5U || far < .110f || length < .047f) return 0U;
-    if (loop && (used < 8U || far < .145f || fabsf(ground_path[0].y) > .075f))
+    if (loop && (used < 8U || far < .135f || fabsf(ground_path[0].y) > .075f))
         return 0U;
     pure_pursuit_state_t state = {0};
     pure_pursuit_config_t cfg = pursuit_cfg;
@@ -478,6 +505,13 @@ static uint8_t rm_rescan_bend(const line_follow_setpoint_t *next,
     uint8_t wide = next->diag.wide_rejects &&
                    (!next->diag.exit_mask ||
                     next->diag.exit_mask == (PURE_PURSUIT_EXIT_LEFT | PURE_PURSUIT_EXIT_RIGHT));
+    /* At the very bottom an oblique single strip may be reported as a
+     * left+right junction before the detector counts any wide rows.
+     * The same long, narrow diagonal test below is still mandatory. */
+    if (next->diag.exit_mask==(PURE_PURSUIT_EXIT_LEFT|PURE_PURSUIT_EXIT_RIGHT) &&
+        next->diag.pixel_count<=3U && !next->diag.locked_exit &&
+        next->diag.junction_x_m>0 && next->diag.junction_x_m<.090f)
+        wide=1U;
     if (!wide && (!next->diag.pixel_count ||
         points[0].row < MT9V03X_1_H-12U || next->diag.junction_x_m > 0.0f))
         return 0U;
@@ -485,7 +519,11 @@ static uint8_t rm_rescan_bend(const line_follow_setpoint_t *next,
     int lo = wide ? 0 : center-24, hi = wide ? MT9V03X_1_W-1 : center+24;
     int count = 0;
     ipm_ground_point_t start_point = {0}, aim = {0};
-    for (int row = MT9V03X_1_H-(wide ? 1 : 11); row >= 60; --row)
+    /* Ignore the last two extra rows when a bottom reflection has
+     * cut an unbranched trace down to three points or fewer. */
+    int crop = next->diag.pixel_count<=3U && !next->diag.exit_mask &&
+               !next->diag.locked_exit ? 13 : 11;
+    for (int row = MT9V03X_1_H-(wide ? 1 : crop); row >= 60; --row)
     {
         int best=1000, left=0, right=0;
         for (int u=lo>1 ? lo-1 : 0; u<=hi+1 && u<(int)MT9V03X_1_W; ++u)
@@ -553,12 +591,12 @@ static void rm_follow_line(line_follow_setpoint_t *next, pure_pursuit_command_t 
 {
     if (matched) rm.unmatched = 0.0f;
     else rm.unmatched += fabsf(rm.ds);
-    if (rm.state == RM_TRACK && rm.visit >= 11U && rm.visit <= 30U &&
-        rm.unmatched > .55f &&
+    if (rm.state == RM_TRACK && rm.visit >= 3U && rm.visit <= 31U &&
+        rm.unmatched > ((rm.visit == 3U || rm.visit == 31U) ? .115f : .55f) &&
         next->diag.junction_x_m < 0.0f && sq_pixel(cmd.aim_x,cmd.aim_y)==1)
     {
-        /* On the unbranched steps the tape can be reliable even when the
-         * model has drifted. Reset the local pose on this visit only. */
+        /* Long straights can lose their fit well before the first bend.
+         * Anchor to this same leg only; never infer a junction or a lap. */
         unsigned v = rm.visit;
         rm_start(v,rm.s-route_map[v].s);
         rm.unmatched = 0.0f;
@@ -654,77 +692,110 @@ static uint8_t rm_near_trace(const line_follow_setpoint_t *next, pure_pursuit_co
     return 1U;
 }
 
-/* A right-angle exit can span 12 cm sideways while remaining entirely
- * inside the normal 11 cm forward gate. Verify the cropped transverse
- * tape directly. Never promote a short isolated row or a two-armed bar. */
-static uint8_t rm_side_arm(const line_follow_setpoint_t *next, pure_pursuit_command_t *cmd)
+/* A right angle may cover most of the image width while remaining
+ * entirely below the forward lookahead. Reuse the connected column
+ * tracer from the line detector on that one case, after both normal
+ * targets failed. A fork, far map-only estimate or a missing image
+ * cannot provide this target. */
+static uint8_t rm_crosswise_bend(const line_follow_setpoint_t *next, pure_pursuit_command_t *cmd)
 {
-    if (rm.state!=RM_TRACK || rm.visit<11U || rm.visit>=32U || !rm.valid ||
-        !rm.seen || rm.ms-rm.seen_ms>100U || next->diag.exit_mask ||
-        next->diag.junction_x_m>=0.0f || next->diag.locked_exit || next->diag.jump_state ||
+    if (rm.state!=RM_TRACK || rm.visit>31U || !rm.valid ||
+        !rm.seen || rm.ms-rm.seen_ms>80U || next->diag.exit_mask ||
+        next->diag.locked_exit || next->diag.jump_state || next->diag.junction_x_m>=0.0f ||
         (next->diag.reason!=STOP_NONE && next->diag.reason!=STOP_NO_LINE &&
          next->diag.reason!=STOP_NO_TARGET)) return 0U;
-    unsigned n=next->diag.pixel_count;
-    if (n>next->diag.ground_count) n=next->diag.ground_count;
-    int side;
-    if (n>=10U)
+
+    unsigned n=next->diag.ground_count;
+    if (n>next->diag.pixel_count) n=next->diag.pixel_count;
+    int direction;
+    if (n>=7U)
     {
-        const ipm_ground_point_t *p=ground_path;
-        if (p[0].x>.080f || fabsf(p[0].y)>.038f ||
-            fabsf(p[n-1U].y-p[0].y)<.085f) return 0U;
-        side=p[n-1U].y>0.0f ? 1 : -1;
-        for (unsigned i=1U; i<n; ++i)
-        {
-            float dx=p[i].x-p[i-1U].x, dy=p[i].y-p[i-1U].y;
-            if (p[i].x>.106f || dy*side<-.005f || dx*dx+dy*dy>.036f*.036f)
-                return 0U;
-        }
+        float dy=ground_path[n-1U].y-ground_path[0].y;
+        if (fabsf(dy)<.080f || fabsf(ground_path[0].y)>.045f || ground_path[0].x>.085f)
+            return 0U;
+        direction=dy<0 ? 1 : -1;
+        for (unsigned i=1; i<n; ++i)
+            if (ground_path[i].x>.110f ||
+                direction*(ground_path[i].y-ground_path[i-1U].y)>.004f) return 0U;
     }
     else
     {
-        /* An abnormally wide horizontal run may yield no centre points.
-         * Only the immediately preceding measured turn may seed it. */
-        if (next->diag.pixel_count || !next->diag.wide_rejects ||
-            rm.ms-rm.seen_ms>45U || rm.last_aim.x<.055f ||
-            rm.last_aim.x>.115f || fabsf(rm.last_aim.y)<.085f) return 0U;
-        side=rm.last_aim.y>0.0f ? 1 : -1;
+        if (rm.visit<11U || next->diag.pixel_count || !next->diag.wide_rejects || rm.ms-rm.seen_ms>40U ||
+            rm.last_aim.x<=0 || rm.last_aim.x>.110f || fabsf(rm.last_aim.y)<.08f) return 0U;
+        direction=rm.last_aim.y<0 ? 1 : -1;
     }
-    if (side*rm.last_aim.y<-.045f) return 0U;
+    if (direction*rm.last_aim.y>.045f) return 0U;
+
     float u,v;
     if (ipm_ground_to_uv(.080f,0.0f,&u,&v)!=IPM_OK) return 0U;
-    int center=(int)(u+.5f);
-    if (center<75 || center+75>=(int)MT9V03X_1_W) return 0U;
-    ipm_ground_point_t first={0},prev={0},aim={0};
-    for (int i=0; i<8; ++i)
+    int centre=(int)(u+.5f);
+    int col=centre+direction*36, opposite=centre-direction*36;
+    if (n>=7U && direction*((int)points[0].col-centre)>8)
     {
-        int offset=18+8*i;
-        int col=center-side*offset;
-        int bottom=MT9V03X_1_H-1;
-        while (bottom>=84 && frame_copy[bottom][col]<=LINE_WHITE_THRESHOLD) --bottom;
-        int top=bottom;
-        while (top>84 && frame_copy[top-1][col]>LINE_WHITE_THRESHOLD) --top;
-        int width=bottom-top+1;
-        if (top<=84 || width>22 || width<(bottom==MT9V03X_1_H-1 && n ? 3 : 7))
-            return 0U;
-        ipm_ground_point_t p;
-        if (ipm_uv_to_ground((float)col,.5f*(bottom+top),&p)!=IPM_OK ||
-            p.x<.055f || p.x>.105f || sq_pixel(p.x,p.y)!=1) return 0U;
-        if (!i) first=p;
-        else if (fabsf(p.x-prev.x)>.010f || fabsf(p.x-first.x)>.024f ||
-                 sq_pixel(.5f*(p.x+prev.x),.5f*(p.y+prev.y))!=1) return 0U;
-        if (i>=2)
-        {
-            /* The other arm must be absent, including a sloping bar. */
-            int opposing=0;
-            for (int row=90; row<(int)MT9V03X_1_H; ++row)
-                if (frame_copy[row][center+side*offset]>LINE_WHITE_THRESHOLD && ++opposing>=2)
-                    return 0U;
-        }
-        if (i==5) aim=p;
-        prev=p;
+        col=(int)points[0].col+direction*28;
+        if (col<40) col=40;
+        if (col+40>=(int)MT9V03X_1_W) col=(int)MT9V03X_1_W-41;
     }
-    if ((prev.y-first.y)*side<.078f) return 0U;
-    *cmd=route_aim(.20f,aim.x,aim.y);
+    if (col<40 || col+40>=(int)MT9V03X_1_W || opposite<0 || opposite>=(int)MT9V03X_1_W)
+        return 0U;
+    /* The sampled arm has to run back toward the incoming line and
+     * continue outwards. Do not select either side of a transverse bar. */
+    int top=-1, bottom=-1;
+    for (int row=84; row<(int)MT9V03X_1_H; ++row)
+    {
+        if (frame_copy[row][opposite]>LINE_WHITE_THRESHOLD) return 0U;
+        if (frame_copy[row][col]<=LINE_WHITE_THRESHOLD) continue;
+        if (top<0) top=row;
+        else if (row!=bottom+1) return 0U;
+        bottom=row;
+    }
+    if (top<=84 || bottom-top<5 || bottom-top>17) return 0U;
+    line_point_t seed={(uint16_t)col,(uint16_t)((top+bottom)/2)}, path[8];
+    if (line_trace_exit(frame_copy,seed,-direction,path,3U)!=3U ||
+        line_trace_exit(frame_copy,seed,direction,path,8U)!=8U ||
+        direction*((int)path[7].col-col)<40) return 0U;
+    for (unsigned i=0; i<8U; ++i)
+        if (abs((int)path[i].row-(int)seed.row)>18) return 0U;
+    ipm_ground_point_t p;
+    if (ipm_point_to_ground(&path[3],&p)!=IPM_OK || sq_pixel(p.x,p.y)!=1) return 0U;
+    *cmd=route_aim(.225f,p.x,p.y);
+    return 1U;
+}
+
+/* Follow only a measured prefix before an unresolved intersection. Never
+ * take appended exit points or alter the lap, map index or branch lock. */
+static uint8_t rm_before_fork(const line_follow_setpoint_t *next, pure_pursuit_command_t *cmd)
+{
+    float j=next->diag.junction_x_m;
+    uint8_t mask=next->diag.exit_mask;
+    uint8_t approach = rm.state==RM_TRACK && rm.visit<32U;
+    /* On the first image of the return junction, stay on the incoming
+     * tape while hx_acquire waits for the second matching observation. */
+    uint8_t returning = rm.state==RM_HEX_LOOP && hx.candidate && !hx.locked;
+    if ((!approach && !returning) || !rm.valid || !rm.seen || rm.ms-rm.seen_ms>100U ||
+        rm.hits>=3U || j<.125f || j>.210f || !(mask&(mask-1U)) ||
+        next->diag.jump_state || (next->diag.locked_exit && !(mask&next->diag.locked_exit)) ||
+        (next->diag.reason!=STOP_NONE && next->diag.reason!=STOP_NO_TARGET &&
+         next->diag.reason!=STOP_NO_LINE)) return 0U;
+    unsigned n=next->diag.pixel_count;
+    if (n>next->diag.ground_count) n=next->diag.ground_count;
+    if (n<5U || ground_path[0].x>.085f || fabsf(ground_path[0].y)>.065f ||
+        points[0].row>=MT9V03X_1_H || points[0].col>=MT9V03X_1_W ||
+        frame_copy[points[0].row][points[0].col]<=LINE_WHITE_THRESHOLD) return 0U;
+    float end=fminf(.165f,j-.020f);
+    unsigned k=0;
+    for (unsigned i=1U; i<n && ground_path[i].x<=end; ++i)
+    {
+        ipm_ground_point_t a=ground_path[i-1U], b=ground_path[i];
+        float dx=b.x-a.x, dy=b.y-a.y;
+        if (dx<=0.0f || dx*dx+dy*dy>.032f*.032f || fabsf(dy)>1.65f*dx ||
+            sq_pixel(b.x,b.y)!=1 || sq_pixel(.5f*(a.x+b.x),.5f*(a.y+b.y))!=1) break;
+        k=i;
+    }
+    ipm_ground_point_t p=ground_path[k];
+    if (k<4U || p.x<.100f || p.x-ground_path[0].x<.038f || fabsf(p.y)>.07f)
+        return 0U;
+    *cmd=route_aim(.205f,p.x,p.y);
     return 1U;
 }
 
@@ -735,8 +806,14 @@ static void rm_select_track(line_follow_setpoint_t *next)
     uint8_t line_ok = rm_line_command(next, &line_cmd);
     if (!line_ok) line_ok = rm_rescan_bend(next,&line_cmd);
     uint8_t map_ok = rm.hits >= 3U && rm_drive(next);
+    uint8_t incoming_lock = 0U;
+    if (!map_ok && !line_ok && rm_before_fork(next,&line_cmd))
+    {
+        line_ok = 1U;
+        incoming_lock = next->diag.locked_exit;
+    }
     if (!map_ok && !line_ok) line_ok = rm_near_trace(next,&line_cmd);
-    if (!map_ok && !line_ok) line_ok = rm_side_arm(next,&line_cmd);
+    if (!map_ok && !line_ok) line_ok = rm_crosswise_bend(next,&line_cmd);
     if (rm.hits >= 3U || line_ok)
     {
         rm.seen = 1U;
@@ -773,6 +850,7 @@ static void rm_select_track(line_follow_setpoint_t *next)
         if (!matched || rm.hits <= 4U) rm.hold_line = 4U;
         else if (rm.hold_line) --rm.hold_line;
         rm_follow_line(next, line_cmd, matched);
+        if (incoming_lock) next->diag.locked_exit = incoming_lock;
         return;
     }
     if (!map_ok)
@@ -847,7 +925,10 @@ static void rm_square_update(line_follow_setpoint_t *next)
             rm.visit = 45U;
             /* Expose progress along the short exit while the cap is hidden. */
             if (sq_state.tail)
-                rm.s = fmaxf(rm.s,route_map[46].s - fmaxf(0.0f,sq_state.dx));
+            {
+                float left=fmaxf(sq_state.dx,sq_state.tail_floor-sq_state.trip);
+                rm.s = fmaxf(rm.s,route_map[46].s - fmaxf(0.0f,left));
+            }
         }
         else if (phase != SQ_GUARD)
             rm.visit = (uint8_t)(41U + (sq_state.turn < -.8f) +
@@ -877,16 +958,12 @@ static void route_publish(line_follow_setpoint_t *next)
 #endif
     line_follow_stop_reason_t reason = next->diag.reason;
     if (rm.state >= RM_FINISH) rm_stop(next,rm.reason);
-    else if (drive_stall_reason) rm_stop(next,(line_follow_stop_reason_t)drive_stall_reason);
     else if (reason == STOP_CAMERA_TIMEOUT || reason == STOP_CONTROL_TIMEOUT ||
              reason == STOP_CAMERA_NOT_READY || reason == STOP_INVALID_PARAM ||
              reason == STOP_IPM_FAILED) rm_stop(next,reason);
     else if (!rm.valid) rm_stop(next,STOP_INVALID_PARAM);
     else if (rm.state < RM_SQUARE_IN) rm_map_update(next);
     else rm_square_update(next);
-
-    /* Keep route choice and stopping authority with the existing logic. */
-    clearance_update(next);
 
     /* A brief miss is retried, never restart after a prolonged stationary
      * loss. Keep startup waiting for its first usable frame as before. */

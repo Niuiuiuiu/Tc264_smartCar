@@ -15,13 +15,9 @@ typedef struct {
 
 static route_corner_state_t corner_state;
 
-/* Defined by the exit tracker, which owns the approach before handoff. */
-static uint8_t rc_exit_axis(float *slope, float *offset);
-
 static void route_corner_reset(void)
 {
     corner_state = (route_corner_state_t){0};
-    corner_state.hits = rc_exit_axis(&corner_state.lane_slope,&corner_state.lane_offset);
 }
 
 static uint8_t rc_stop(line_follow_setpoint_t *next, line_follow_stop_reason_t reason)
@@ -233,8 +229,9 @@ static uint8_t route_corner_update(line_follow_setpoint_t *next, float ds,
     float m = 0, b = 0, far_x = 0;
     /* The same tape rotates from a horizontal to a longitudinal strip.
      * A displaced car may still see the entire strip at a large offset.
-     * Widen only for a previously observed turning arm. Do not use this
-     * wider search to acquire a new corner or choose a square exit. */
+     * Outside the normal 85 mm corridor require a long fitted strip
+     * and a white point at 170 mm. Use the widest search only while
+     * rotating around an arm that has already been seen. */
     uint8_t turning_lane = s->phase == 2U ||
                           (s->phase == 1U && s->have_arm && s->turn_trip > .14f &&
                            (s->turning || s->bend > .54f));
@@ -250,35 +247,12 @@ static uint8_t route_corner_update(line_follow_setpoint_t *next, float ds,
             have=1U;
         }
     }
-    int lane = sq_fit_lane_limit(&m,&b,&far_x,have,turning_lane ? .15f : .085f);
-    uint8_t strong = lane >= 9 && far_x >= .235f && fabsf(b) < .15f &&
+    float strong_limit = turning_lane && s->phase == 1U ? .170f : .150f;
+    float search_limit = turning_lane ? strong_limit : (s->phase == 0U ? .105f : .085f);
+    int lane = sq_fit_lane_limit(&m,&b,&far_x,have,search_limit);
+    uint8_t strong = lane >= 9 && far_x >= .235f && fabsf(b) < strong_limit &&
                      fabsf(m*.170f+b) < .115f && sq_pixel(.170f,m*.170f+b)==1;
     if (fabsf(b) > .085f && !strong) lane=0;
-    /* Just after the fork, a diagonal near the centre can steal several
-     * rows from the locked straight. Follow a displaced axis only when it
-     * is supported at both preview distances in the CURRENT image. */
-    if (!s->phase && s->hits && (s->trip < .20f || fabsf(s->lane_offset) > .065f))
-    {
-        float co=cosf(da), si=sinf(da);
-        float den=co+s->lane_slope*si;
-        if (den>.65f)
-        {
-            float a=(s->lane_slope*co-si)/den;
-            float off=(s->lane_offset+s->lane_slope*ds)/den;
-            float pred=.17f*a+off, far=0.0f;
-            int n=sq_fit_lane_limit(&a,&off,&far,1U,.120f);
-            float at=.17f*a+off;
-            if (n>=9 && far>=.235f && fabsf(at)<.115f &&
-                fabsf(at-pred)<.040f && sq_pixel(.17f,at)==1 &&
-                sq_pixel(.23f,.23f*a+off)==1)
-            {
-                m=a;
-                b=off;
-                lane=n;
-                far_x=far;
-            }
-        }
-    }
     /* Skid steering can move the wheel prediction outside the visual
      * search window. Retry once along the last *observed* axis, never
      * accepting an unrelated strip or extrapolating across a blank frame. */
@@ -310,7 +284,7 @@ static uint8_t route_corner_update(line_follow_setpoint_t *next, float ds,
             s->confirmed = same ? 2U : 1U;
             s->cx = x;
             s->cy = y;
-            if (same && x < .305f && (x < .215f || fabsf(.165f*m+b)<.060f))
+            if (same && x < .305f)
             {
                 s->phase = 1U;
                 s->initial_heading = atan2f(1.0f, k);
@@ -321,8 +295,6 @@ static uint8_t route_corner_update(line_follow_setpoint_t *next, float ds,
         {
             if (!lane || far_x < .135f) return rc_missing(next, ms);
             s->hits = (uint8_t)lane;
-            s->lane_slope = m;
-            s->lane_offset = b;
             float ax = fminf(.165f, far_x);
             rc_command(next, ax, m*ax + b, ms);
             return 0U;
