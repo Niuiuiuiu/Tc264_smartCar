@@ -47,8 +47,10 @@ void motor_ctrl_init(void){            //阻力较大电机以i项驱动为主 p太大速度曲线
 /** 动态前馈计算函数 */
 static float motor_calc_speed_feedforward(motor_ctrl_t *motor){
     if(motor->target_speed == 0.0f){return 0.0f;}
+    float target_abs = fabsf(motor->target_speed);
     float speed = fabsf((float)motor->info.speed);
-    float end = fminf(V_COMPENSATE, 0.85f * fabsf(motor->target_speed));
+    float signed_speed = motor->target_speed > 0.0f ? (float)motor->info.speed : -(float)motor->info.speed;
+    float end = fminf(V_COMPENSATE, 0.85f * target_abs);
     float ff = motor->ff_run;
     if (speed < V_FADE)
     {
@@ -59,6 +61,17 @@ static float motor_calc_speed_feedforward(motor_ctrl_t *motor){
     else if (speed < end)
     {
         ff += motor->ff_slope * (end - speed);
+    }
+    // 低目标速度按比例衰减前馈，避免急弯低速时被启动前馈猛踹回高速。
+    if (target_abs < V_FADE)
+    {
+        ff *= target_abs / V_FADE;
+    }
+    // 实测速度高于目标速度（需要减速）时平缓撤掉前馈，不与制动反向对抗。
+    if (signed_speed > target_abs)
+    {
+        float brake_fade = 1.0f - fminf(1.0f, (signed_speed - target_abs) / 15.0f);
+        ff *= brake_fade;
     }
     return motor->target_speed > 0.0f ? ff : -ff;
 }

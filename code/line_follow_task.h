@@ -3,10 +3,30 @@
 
 #include <stdint.h>
 
-/** 0 为串口调试（定时中断仍驱动两轮），1 为单摄循迹。 */
+/** 0 为串口图传，1 为单摄循迹。 */
 #ifndef LINE_FOLLOW_ENABLE
 #define LINE_FOLLOW_ENABLE 1
 #endif
+
+#ifndef LINE_FOLLOW_IMAGE_TX_ENABLE
+#define LINE_FOLLOW_IMAGE_TX_ENABLE 1U
+#endif
+/* 0 restores the original local line follower and original TC01 packets. */
+#ifndef LINE_FOLLOW_ROUTE_ENABLE
+#define LINE_FOLLOW_ROUTE_ENABLE 1U
+#endif
+#if LINE_FOLLOW_ENABLE && LINE_FOLLOW_IMAGE_TX_ENABLE
+void line_image_tx_poll(void);
+#endif
+
+#ifndef LINE_FOLLOW_ANTI_JUMP_ENABLE
+#define LINE_FOLLOW_ANTI_JUMP_ENABLE 1U
+#endif
+#define LINE_ENTRY_JUMP_LIMIT_PX 80
+#define LINE_ENTRY_RESEARCH_PX 40
+#define LINE_JUMP_HOLD_MS 100U
+#define LINE_JUMP_RECOVERY_MS 300U
+#define LINE_JUMP_RECOVERY_VEL 0.28f
 
 #define LINE_FOLLOW_CONTROL_MS 10U
 
@@ -23,8 +43,7 @@ typedef enum {
     STOP_CONTROL_TIMEOUT = 7,
     STOP_FINISH = 8,
     STOP_INVALID_PARAM = 9,
-    STOP_CAMERA_NOT_READY = 10,
-    STOP_LINE_CONFIRM = 11  // 等待下一张近端位置连续的图像
+    STOP_CAMERA_NOT_READY = 10
 } line_follow_stop_reason_t;
 
 typedef struct {
@@ -35,6 +54,12 @@ typedef struct {
     uint32_t lost_frames, frame_id, stop_events;
     float junction_x_m;  // 路口中心纵向距离，未检测到或投影失败为 -1
     uint16_t exit_lost_frames;  // 连续看到分叉但缺少已锁出口的帧数
+    uint8_t jump_state; // 0 normal, 1 research, 2 hold, 3 expired
+    uint16_t jump_ms;
+    uint8_t route_state, route_visit, route_hits, route_flags;
+    uint16_t route_progress_cm, route_age_ms;
+    /* STM elapsed time, microseconds. Values saturate at 65535. */
+    uint16_t detect_us, route_us, work_us, control_us;
     float age_ms;  // 首帧前为 -1
 } line_follow_diagnostics_t;
 
@@ -43,6 +68,9 @@ void line_follow_get_diagnostics(line_follow_diagnostics_t *out);
 
 /** @brief 在 CPU0 上初始化底盘、IPM 和摄像头，随后可启动控制定时器。 */
 void line_follow_task_init(void);
+
+/* Call once after peripheral setup, just before enabling the PIT. */
+void line_follow_task_prepare_control(void);
 
 /** @brief 在 CPU0 主循环中尝试处理一张新图像。 */
 void line_follow_task_poll(void);

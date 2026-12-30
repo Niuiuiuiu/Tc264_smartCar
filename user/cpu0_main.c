@@ -70,9 +70,11 @@ int core0_main(void)
     // 此处编写用户代码 例如外设初始化代码等
     cpu_wait_event_ready();         // 等待所有核心初始化完毕
 #if LINE_FOLLOW_ENABLE
+#if !LINE_FOLLOW_IMAGE_TX_ENABLE
     const uint8 vofa_tail[] = {0x00U, 0x00U, 0x80U, 0x7FU};
     const uint32_t vofa_period_ticks = IfxStm_getFrequency(&MODULE_STM0) / 50U;
     uint32_t last_vofa_tick;
+#endif
 
     line_follow_task_init();
     vofa_uart_status = wireless_uart_init();
@@ -81,13 +83,17 @@ int core0_main(void)
         // The driver leaves RTS configured as an output on handshake failure.
         gpio_init(WIRELESS_UART_RTS_PIN, GPI, GPIO_HIGH, GPI_PULL_UP);
     }
+    line_follow_task_prepare_control();
     pit_ms_init(CCU60_CH0, LINE_FOLLOW_CONTROL_MS);
+    #if !LINE_FOLLOW_IMAGE_TX_ENABLE
     last_vofa_tick = IfxStm_getLower(&MODULE_STM0);
+    #endif
 
     while (TRUE)
     {
         line_follow_task_poll();
 
+#if !LINE_FOLLOW_IMAGE_TX_ENABLE
         uint32_t now = IfxStm_getLower(&MODULE_STM0);
         if (now - last_vofa_tick >= vofa_period_ticks)
         {
@@ -108,6 +114,7 @@ int core0_main(void)
             uart_write_buffer(WIRELESS_UART_INDEX, vofa_tail, sizeof(vofa_tail));
             ++vofa_tx_frames;
         }
+#endif
     }
 #else
     // uart_init(UART_2, 460800, UART2_TX_P10_5, UART2_RX_P10_6); // 初始化无线调试串口

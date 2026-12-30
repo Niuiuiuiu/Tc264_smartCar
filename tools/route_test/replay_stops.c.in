@@ -1,0 +1,114 @@
+/* Offline, real TC01 observations only. No vehicle motion or generated images. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
+#include "line_follow_task.c"
+
+uint32_t MODULE_STM0;
+uint8_t mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];
+motor_ctrl_t motor_left, motor_right;
+void chassis_init(void) {}
+void chassis_stop(void) {}
+void chassis_ctrl(float v, float w, float dt) { (void)v; (void)w; (void)dt; }
+
+typedef struct {
+    uint32_t id, tick;
+    float left, right, junction;
+    uint8_t n, mask, wide, hits;
+} observation_t;
+
+static void check_stops(void)
+{
+    const line_follow_stop_reason_t faults[] = {STOP_CAMERA_TIMEOUT, STOP_CONTROL_TIMEOUT,
+        STOP_CAMERA_NOT_READY, STOP_IPM_FAILED, STOP_INVALID_PARAM};
+    for (unsigned k=0; k<sizeof(faults)/sizeof(*faults); ++k)
+    for (unsigned state=RM_TRACK; state<=RM_LOCK; ++state)
+    {
+        route_reset();
+        rm.state=state;
+        rm.valid=1;
+        line_follow_setpoint_t next={.command={.25f,1.0f,.14f,.02f},.status=PURE_PURSUIT_TRACK};
+        next.diag.reason=faults[k];
+        route_publish(&next);
+        assert(rm.state==RM_GUARD && rm.reason==faults[k]);
+        assert(setpoint.status==PURE_PURSUIT_STOP && setpoint.command.target_vel==0.0f);
+        next.diag.reason=STOP_NONE;
+        route_publish(&next);
+        assert(rm.state==RM_GUARD && setpoint.status==PURE_PURSUIT_STOP);
+    }
+}
+
+int main(int argc, char **argv)
+{
+#ifdef _WIN32
+    _setmode(_fileno(stdin),_O_BINARY);
+#endif
+    assert(argc==2 && sizeof(observation_t)==24);
+    ipm_init();
+    check_stops();
+    route_reset();
+    unsigned track=!strcmp(argv[1],"track"), corner=!strcmp(argv[1],"corner");
+    if (track)
+        rm_start(26,.05f); /* This clip has zero map hits. No global pose replay. */
+    else if (corner)
+    {
+        rm.state=RM_HEX_OUT;
+        rm.visit=39;
+        hx.locked=hx.corner=1;
+    }
+    else
+    {
+        assert(!strcmp(argv[1],"search"));
+        /* Start at the observed 6 -> 7 transition. TC01 does not include
+         * the exact internal distance or yaw, so use the search thresholds. */
+        rm.state=RM_SEEK;
+        rm.visit=43;
+        sq_state.phase=SQ_SEARCH;
+        sq_state.crossed=1;
+        sq_state.trip=.50f;
+        sq_state.turn=-3.0f;
+    }
+    observation_t f, prev={0};
+    while (fread(&f,sizeof f,1,stdin))
+    {
+        uint8_t coords[PATH_CAPACITY][2];
+        assert(f.n<=PATH_CAPACITY && fread(coords,2,f.n,stdin)==f.n);
+        assert(fread(frame_copy,1,sizeof frame_copy,stdin)==sizeof frame_copy);
+        for (unsigned i=0;i<f.n;++i)
+            points[i]=(line_point_t){coords[i][0],coords[i][1]};
+        /* Integrate sampled feedback over the recorded STM interval. */
+        float dt=prev.id ? (f.tick-prev.tick)*1e-8f : 0;
+        rm.ms+=(uint32_t)(dt*1000+.5f);
+        rm.ds=.25f*(prev.left+prev.right+f.left+f.right)*dt*RM_COUNT_M*100;
+        rm.da=.5f*(prev.right+f.right-prev.left-f.left)*dt*RM_COUNT_M*100/CAR_EFFECTIVE_TRACK_WIDTH_M;
+        rm.valid=1;
+        rm.flags=RM_ODOM;
+        line_follow_setpoint_t next={0};
+        next.diag.pixel_count=f.n;
+        next.diag.ground_count=build_ground_path(f.n);
+        next.diag.exit_mask=f.mask;
+        next.diag.wide_rejects=f.wide;
+        next.diag.junction_x_m=f.junction;
+        next.status=f.n ? PURE_PURSUIT_TRACK : PURE_PURSUIT_STOP;
+        next.diag.reason=f.n ? STOP_NONE : STOP_NO_LINE;
+        if (track)
+        {
+            assert(!f.hits);
+            rm.hits=f.hits;
+            rm_select_track(&next);
+        }
+        else
+            route_publish(&next);
+        float x=next.command.aim_x, y=next.command.aim_y, u=-1, v=-1;
+        if (x>0) ipm_ground_to_uv(x,y,&u,&v);
+        printf("%u %u %u %u %.2f %.2f %d %.4f %u %u\n",f.id,(unsigned)rm.state,
+            (unsigned)next.status,(unsigned)next.diag.reason,u,v,sq_pixel(x,y),
+            next.command.target_omega,(unsigned)next.diag.locked_exit,(unsigned)rm.flags);
+        prev=f;
+    }
+    return 0;
+}

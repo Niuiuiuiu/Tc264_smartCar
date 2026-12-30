@@ -27,6 +27,11 @@
 
 #define CAR_ENCODER_COUNTS_PER_WHEEL_REV  2368.0f  // 编码器每转脉冲数, 2371左边 2365右边
 
+/* Wheel targets per 10 ms. Zero is reserved for stops and the inside
+ * wheel of a tight bend. Keep the outer wheel within the speed envelope. */
+#define CAR_DRIVE_MIN_COUNTS_10MS  102.0f
+#define CAR_DRIVE_MAX_COUNTS_10MS  175.0f
+
 #define CAR_ENCODER_MAX_COUNTS_PER_DT  30000.0f  // 编码器每dt的最大脉冲数
 
 /* 左右电机 PWM、方向和编码器引脚。 */

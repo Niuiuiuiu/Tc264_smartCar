@@ -30,8 +30,6 @@ typedef struct
     float junction_speed_mps;      /**< 路口内跟踪已选出口的基准速度，单位 m/s。 */
     float max_omega_radps;         /**< 角速度绝对值上限，单位 rad/s，须为有限正值。 */
     uint8_t junction_clear_frames; /**< 解除出口锁定所需的连续无路口且可循迹的帧数。 */
-    float near_lookahead_m;        /**< 弯道纠偏的近前视半径，单位 m，0 关闭。 */
-    float max_lateral_accel_mps2;  /**< 横向加速度上限，单位 m/s^2，0 关闭。 */
 } pure_pursuit_config_t;
 
 typedef enum {
@@ -66,6 +64,7 @@ typedef struct
 {
     float target_vel;   /**< 目标线速度，单位 m/s，向前为正。 */
     float target_omega; /**< 目标角速度，单位 rad/s，左转为正。 */
+    float aim_x, aim_y; // Ground target for TC01 overlay only.
 } pure_pursuit_command_t;
 
 /** @brief 当前帧的循迹结果。 */
@@ -79,9 +78,9 @@ typedef enum
 /**
  * @brief 根据一帧新图像对应的路径点更新循迹指令。
  * @details 沿路径由近到远查找前视目标。相邻有效点跨越前视圆时取线段与圆的交点。
- *          首点已在前视圆外时停车。遇无效点截断，圆内取最远有效点，
+ *          遇到圆上或圆外的有效点且无法插值时，直接取该点。遇无效点截断，圆内取最远有效点，
  *          并按目标距离与前视半径的比值降低车速。目标点 (x, y) 对应的曲率为 @c 2*y/(x*x+y*y)，
- *          近处偏差大时增加近点曲率的权重，按横向加速度和角速度上限降低车速。
+ *          再按角速度上限降低车速，最后用线速度乘曲率得到角速度。
  *          检测到路口时按直行、左转、右转的优先级锁定一个可用出口，
  *          路径中尚未包含出口时补上出口点。路口内丢失已锁定的出口则停车。
  *          路口消失后继续沿有效路径循迹，连续确认后解除锁定。

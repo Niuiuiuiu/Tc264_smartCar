@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "zf_device_mt9v03x_double.h"
 
+#define LINE_WHITE_THRESHOLD 180
 #define LINE_DETECT_ROW_STEP 5
 
 
@@ -32,7 +33,7 @@ uint16_t line_detect_wide_rejects(void);
 /**
  * @brief 从近端开始跟踪相连的白线，急弯时切换至逐列搜索。
  * @details 按路径顺序采样。遇断线或多个出口时结束普通路径。
- *          只从近场选线，首次以图像中心列为参考。只有远处亮段时返回 0。
+ *          首次选线以图像中心列为参考。
  * @param[in] image 摄像头灰度图像。
  * @param[out] points 中心点缓冲区，按从近到远的顺序写入。
  * @param[in] capacity points 缓冲区可容纳的点数。
@@ -43,6 +44,8 @@ size_t line_detect(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],line_point_t *points,
 /**
  * @brief 带近端参考列的循迹。hint 为上一帧近端列，负数禁用参考。
  */
+size_t line_detect_local(uint8_t image[MT9V03X_1_H][MT9V03X_1_W], line_point_t *out,
+    size_t capacity, int hint, int radius);
 size_t line_detect_with_hint(uint8_t image[MT9V03X_1_H][MT9V03X_1_W],
     line_point_t *out, size_t capacity, int hint);
 
