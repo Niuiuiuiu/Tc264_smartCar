@@ -1,0 +1,37 @@
+/* 2 mm ground grid. Render the measured-IPM view of the estimated white tape. */
+typedef ipm_ground_point_t point_t;
+enum
+{
+    GRID = 3200,
+    SCALE = 500
+};
+static uint8_t tape[GRID][GRID];
+static point_t ground[MT9V03X_1_H][MT9V03X_1_W];
+
+static void draw_segment(point_t a, point_t b, int radius)
+{
+    int steps = (int)(2 * SCALE * hypotf(b.x - a.x, b.y - a.y));
+    for (int i = 0; i <= steps; ++i)
+    {
+        int x = (int)roundf((a.x + (b.x - a.x) * i / steps) * SCALE) + GRID / 2;
+        int y = (int)roundf((a.y + (b.y - a.y) * i / steps) * SCALE) + GRID / 2;
+        assert(x >= radius && y >= radius && x + radius < GRID && y + radius < GRID);
+        for (int j = -radius; j <= radius; ++j)
+            for (int k = -radius; k <= radius; ++k)
+                if (j * j + k * k <= radius * radius)
+                    tape[x + j][y + k] = 230;
+    }
+}
+
+static void render(float x, float y, float angle, int side)
+{
+    float c = cosf(angle) * SCALE, s = sinf(angle) * SCALE;
+    for (int r = 0; r < MT9V03X_1_H; ++r)
+        for (int u = 0; u < MT9V03X_1_W; ++u)
+        {
+            point_t p = ground[r][u];
+            int i = (int)(GRID / 2 + (x * SCALE + c * p.x - s * p.y) + 0.5f);
+            int j = (int)(GRID / 2 + side * (y * SCALE + s * p.x + c * p.y) + 0.5f);
+            mt9v03x_image_1[r][u] = (unsigned)i < GRID && (unsigned)j < GRID ? tape[i][j] : 0;
+        }
+}

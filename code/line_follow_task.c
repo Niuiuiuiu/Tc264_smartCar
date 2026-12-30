@@ -58,6 +58,7 @@ static const pure_pursuit_config_t pursuit_cfg = {      //（puresuit基础配置）实
  * 在末尾的 0U 前依次填 PURE_PURSUIT_EXIT_LEFT、STRAIGHT 或 RIGHT 对应的常量。
  * 只有 0U 时沿用原来的选路规则，方便继续单段调车。
  */
+/* Local visual front end only. Directed route control follows in route_memory.h. */
 static const uint8_t junction_route[] = {0U};
 /** PURE_PURSUIT_EXIT_LEFT,      // 进环
     PURE_PURSUIT_EXIT_STRAIGHT,  // 出环
@@ -119,6 +120,16 @@ static uint8_t camera_ready; //	摄像头初始化是否成功
 
 #if LINE_FOLLOW_IMAGE_TX_ENABLE
 #include "zf_device_wireless_uart.h"
+#if LINE_FOLLOW_ROUTE_ENABLE
+/* Camera task only. The ISR measures its own time in a local variable. */
+static uint32_t work_start, detect_start, filter_ticks;
+static uint8_t detect_started;
+static uint16_t line_elapsed_us(uint32_t ticks)
+{
+    float us = (float)ticks * (tick_seconds * 1000000.0f);
+    return us >= 65535.0f ? 65535U : (uint16_t)(us + .5f);
+}
+#endif
 #if MT9V03X_1_W != 188 || MT9V03X_1_H != 120 || LINE_DETECT_ROW_STEP != 5
 #error Image protocol TC01 requires 188x120 and row step 5
 #endif
@@ -138,14 +149,24 @@ static uint8_t packet[3040];
 #pragma section all restore
 static volatile unsigned write_slot;
 static image_slot_t * volatile pending_image;
+/* CPU0 limits telemetry only. Perception and control run at their own rates. */
+static uint32_t tx_min_ticks, tx_last_tick;
+static uint8_t tx_started, tx_last_state, tx_last_reason;
 
 static image_slot_t *stage_image(const line_follow_setpoint_t *next)
 {
     if (pending_image != NULL || !next->diag.frame_id ||
         next->diag.reason == STOP_CAMERA_TIMEOUT) return NULL;
+    if (tx_started && next->frame_tick - tx_last_tick < tx_min_ticks &&
+        next->diag.route_state == tx_last_state && next->diag.reason == tx_last_reason)
+        return NULL;
     image_slot_t *s = &slots[write_slot];
     if (s->ready) return NULL;
     __dsync();
+    tx_started = 1U;
+    tx_last_tick = next->frame_tick;
+    tx_last_state = next->diag.route_state;
+    tx_last_reason = (uint8_t)next->diag.reason;
     memcpy(s->gray, frame_copy, sizeof(s->gray));
     s->tick = next->frame_tick;
     s->edge = last_frame_edge;
@@ -206,13 +227,22 @@ void line_image_tx_poll(void)
     image_slot_t *s = &slots[read_slot];
     if (!s->ready) return;
     __dsync();
+    /* If RTS held the sender up, discard the older of two queued frames.
+     * Never overwrite a slot being filled, or interrupt a packet in flight. */
+    if (slots[read_slot ^ 1U].ready)
+    {
+        __dsync();
+        s->ready = 0U;
+        read_slot ^= 1U;
+        return;
+    }
     const line_follow_diagnostics_t *d = &s->diag;
     /* 保持 I0-I16 顺序。帧号另外按整数发送，避免浮点精度损失。 */
     const float data[] = {
         d->left_target,d->left_speed,d->right_target,d->right_speed,
         d->status,d->pixel_count,d->ground_count,d->exit_mask,d->locked_exit,
-        d->reason,d->lost_frames,d->frame_id,d->age_ms,d->wide_rejects,
-        d->stop_events,d->junction_x_m,d->exit_lost_frames
+        d->reason,(float)d->lost_frames,(float)d->frame_id,d->age_ms,d->wide_rejects,
+        (float)d->stop_events,d->junction_x_m,d->exit_lost_frames
     };
     memcpy(packet,"TC01",4);
     memcpy(packet+6,&d->frame_id,4);
@@ -232,7 +262,28 @@ void line_image_tx_poll(void)
         packet[pos++] = d->jump_ms > 255U ? 255U : (uint8_t)d->jump_ms;
         packet[pos++] = 0;
     }
+#if LINE_FOLLOW_ROUTE_ENABLE
+    /* TC01: optional 8 bytes after the optional jump block, little-endian. */
+    packet[pos++] = d->route_state;
+    packet[pos++] = d->route_visit;
+    packet[pos++] = d->route_hits;
+    packet[pos++] = d->route_flags;
+    packet[pos++] = (uint8_t)d->route_progress_cm;
+    packet[pos++] = (uint8_t)(d->route_progress_cm >> 8);
+    packet[pos++] = (uint8_t)d->route_age_ms;
+    packet[pos++] = (uint8_t)(d->route_age_ms >> 8);
+    /* TC01 mode 0x10 follows the route block, before either image codec. */
+    const uint16_t timing[] = {d->detect_us, d->route_us, d->work_us, d->control_us};
+    for (unsigned j = 0; j < 4; ++j)
+    {
+        packet[pos++] = (uint8_t)timing[j];
+        packet[pos++] = (uint8_t)(timing[j] >> 8);
+    }
+#endif
     pos = encode_image(s,pos);
+#if LINE_FOLLOW_ROUTE_ENABLE
+    packet[18] |= 0x20U | 0x10U;
+#endif
     if (d->jump_state) packet[18] |= 0x80U;
     __dsync();
     s->ready = 0;
@@ -471,12 +522,18 @@ static size_t extend_ground_path(size_t used, pure_pursuit_junction_t *junction)
     return used;
 }
 
+#if LINE_FOLLOW_ROUTE_ENABLE
+#include "route_memory.h"
+#else
+#define route_publish publish_setpoint
+#endif
+
 void line_follow_task_init(void)
 {
     uint32_t frequency = IfxStm_getFrequency(&MODULE_STM0);
 
     applied = (line_follow_diagnostics_t){0};
-    setpoint = (line_follow_setpoint_t){0};
+    setpoint = (line_follow_setpoint_t){.command = {0}};
     frame_id = lost_frames = 0U;
     reset_observation();
     camera_ready = 0U;
@@ -494,6 +551,9 @@ void line_follow_task_init(void)
     junction_confirm_frames = 0U;
     finish_frames = 0U;
     pursuit_state = (pure_pursuit_state_t){0};
+#if LINE_FOLLOW_ROUTE_ENABLE
+    route_reset();
+#endif
     chassis_init();
     chassis_stop();
     ipm_init();
@@ -502,6 +562,10 @@ void line_follow_task_init(void)
         return;
     }
 
+#if LINE_FOLLOW_IMAGE_TX_ENABLE
+    tx_started = 0U;
+    tx_min_ticks = (uint32_t)((uint64_t)frequency * 58U / 1000U);
+#endif
     tick_seconds = 1.0f / (float)frequency;
     timeout_ticks = (uint32_t)((uint64_t)frequency * LINE_FOLLOW_FRAME_TIMEOUT_MS / 1000U);
     camera_ready = (mt9v03x_double_init(mt9v03x_1) == 0U);
@@ -509,13 +573,34 @@ void line_follow_task_init(void)
     startup_tick = last_control_tick;
 }
 
+/* Called once, after all blocking peripheral setup and BEFORE enabling the
+ * control timer. Wireless auto-baud alone takes 125..135 ms. That delay must
+ * never become the first 10 ms motor interval or an odometry fault. */
+void line_follow_task_prepare_control(void)
+{
+    /* Discard counts and any completed image from the unpowered interval. */
+    chassis_stop();
+    uint32_t saved = interrupt_global_disable();
+    last_frame_edge = camera_edge;
+    startup_tick = IfxStm_getLower(&MODULE_STM0);
+    last_control_tick = startup_tick;
+    last_image_tick = startup_tick;
+    interrupt_global_enable(saved);
+}
+
 void line_follow_task_poll(void)
 {
-    line_follow_setpoint_t next = {0};
+    line_follow_setpoint_t next = {.command = {0}};
     uint32_t edge = camera_edge;
     size_t count;
     pure_pursuit_junction_t junction;
 
+#if LINE_FOLLOW_ROUTE_ENABLE && LINE_FOLLOW_IMAGE_TX_ENABLE
+    if (!camera_ready || edge == last_frame_edge) return;
+    work_start = IfxStm_getLower(&MODULE_STM0);
+    detect_started = 0U;
+    filter_ticks = 0U;
+#endif
     if (!camera_ready || finish_frames >= LINE_FOLLOW_FINISH_FRAMES ||
         !capture_frame(edge, &next.frame_tick))
     {
@@ -553,13 +638,28 @@ void line_follow_task_poll(void)
         reset_observation();
         next.diag.reason = STOP_CAMERA_TIMEOUT;
         lost_frames = 0U;
-        publish_setpoint(&next);
+        route_publish(&next);
         return;
     }
 
+#if LINE_FOLLOW_ROUTE_ENABLE
+#if LINE_FOLLOW_IMAGE_TX_ENABLE
+    uint32_t filter_start = IfxStm_getLower(&MODULE_STM0);
+#endif
+    route_begin_frame(next.frame_tick);
+#if LINE_FOLLOW_IMAGE_TX_ENABLE
+    detect_start = IfxStm_getLower(&MODULE_STM0);
+    filter_ticks = detect_start - filter_start;
+    detect_started = 1U;
+#endif
+#endif
     count = line_detect_with_hint(frame_copy, points, PATH_CAPACITY, near_col);
 #if LINE_FOLLOW_ANTI_JUMP_ENABLE
-    if (pursuit_state.locked_exit || route_step != ROUTE_IDLE ||
+    if (
+#if LINE_FOLLOW_ROUTE_ENABLE
+        route_owns_target() ||
+#endif
+        pursuit_state.locked_exit || route_step != ROUTE_IDLE ||
         (junction_route[0] && !junction_route[route_index]))
     {
         jump_anchor = -1;
@@ -597,7 +697,7 @@ void line_follow_task_poll(void)
                 jump_active = 0U;
                 jump_anchor = -1;
             }
-            publish_setpoint(&next);
+            route_publish(&next);
             return;
         }
         next.diag.jump_state = 1U;
@@ -630,11 +730,21 @@ void line_follow_task_poll(void)
             reset_observation();
             pursuit_state.clear_frames = 0U;
             next.diag.reason = STOP_IPM_FAILED;
-            publish_setpoint(&next);
+            route_publish(&next);
             return;
         }
         next.diag.junction_x_m = ground_path[count].x;
     }
+#if LINE_FOLLOW_ROUTE_ENABLE
+    if (route_entry_locked())
+    {
+        /* The inbound lane fit owns both sides of the first crossing. */
+        pursuit_state = (pure_pursuit_state_t){0};
+        next.diag.locked_exit = PURE_PURSUIT_EXIT_STRAIGHT;
+        route_publish(&next);
+        return;
+    }
+#endif
     if (!prepare_route(&junction, count, next.diag.junction_x_m))
     {
         if (pixel_count && !count) next.diag.reason = STOP_IPM_FAILED;
@@ -642,7 +752,7 @@ void line_follow_task_poll(void)
             next.diag.reason = STOP_FINISH;
         else next.diag.reason = STOP_ROUTE_MISMATCH;
         pursuit_state.clear_frames = 0U;
-        publish_setpoint(&next);
+        route_publish(&next);
         return;
     }
 
@@ -705,7 +815,7 @@ void line_follow_task_poll(void)
     }
     else if (next.status == PURE_PURSUIT_STOP || approach) jump_anchor = -1;
 #endif
-    publish_setpoint(&next);
+    route_publish(&next);
 }
 
 void line_follow_task_control_tick(void)
@@ -763,6 +873,14 @@ void line_follow_task_control_tick(void)
         d.left_speed = (float)motor_left.info.speed;
         d.right_speed = -(float)motor_right.info.speed;
     }
+#if LINE_FOLLOW_ROUTE_ENABLE
+    /* These two samples are already signed forward-positive. Never read or
+     * clear the hardware counters again from the image task. */
+    route_control_sample(&d, elapsed);
+#endif
+#if LINE_FOLLOW_ROUTE_ENABLE && LINE_FOLLOW_IMAGE_TX_ENABLE
+    d.control_us = line_elapsed_us(IfxStm_getLower(&MODULE_STM0) - now);
+#endif
     applied = d;
 #if LINE_FOLLOW_IMAGE_TX_ENABLE
     /* 一张图只绑定首次实际控制结果，不在中断内压缩或发送。 */

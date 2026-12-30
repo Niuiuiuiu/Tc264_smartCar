@@ -83,6 +83,7 @@ int core0_main(void)
         // The driver leaves RTS configured as an output on handshake failure.
         gpio_init(WIRELESS_UART_RTS_PIN, GPI, GPIO_HIGH, GPI_PULL_UP);
     }
+    line_follow_task_prepare_control();
     pit_ms_init(CCU60_CH0, LINE_FOLLOW_CONTROL_MS);
     #if !LINE_FOLLOW_IMAGE_TX_ENABLE
     last_vofa_tick = IfxStm_getLower(&MODULE_STM0);

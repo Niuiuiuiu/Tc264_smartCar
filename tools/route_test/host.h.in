@@ -1,0 +1,17 @@
+#include <stdint.h>
+typedef int pwm_channel_enum, gpio_pin_enum, encoder_index_enum, encoder_channel1_enum,
+    encoder_channel2_enum;
+#define MT9V03X_1_H 120
+#define MT9V03X_1_W 188
+extern uint8_t mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];
+extern uint32_t MODULE_STM0;
+uint32_t wireless_uart_send_buffer(const uint8_t *data, uint32_t len);
+#define mt9v03x_finish_flag_1 1
+#define mt9v03x_double_init(camera) 0
+#define IfxStm_getFrequency(stm) 100000000U
+#define IfxStm_getLower(stm) (*(stm))
+#define __dsync() ((void)0)
+#define interrupt_global_disable() 0U
+#define interrupt_global_enable(saved) ((void)(saved))
+#define gpio_get_level(pin) 0
+#define exti_flag_get(pin) 0

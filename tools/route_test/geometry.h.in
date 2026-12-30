@@ -1,0 +1,66 @@
+#ifndef REF_ROUTE_H_INCLUDED
+#define REF_ROUTE_H_INCLUDED
+
+#include "ipm.h"
+
+/* OFFLINE TEST ONLY. Centre of the white tape in metres, x right, y up in the rectified photo.
+ * Model from 2026-12-29. Mean vertical length of small square assumed to be 0.25 m.
+ * A repeated coordinate is a separate visit, never a nearest-node shortcut. */
+enum {
+    REF_LONG = 3, REF_POLYGON = 4, REF_NECK = 11, REF_ZIG = 12, REF_U = 18,
+    REF_STEPS = 24, REF_CENTRE = 31, REF_TOP = 32,
+    REF_HEX_IN = 33, REF_HEX_OUT = 39, REF_LEFT = 40,
+    REF_SQUARE_IN = 41, REF_SQUARE_OUT = 45, REF_END = 46
+};
+
+static const ipm_ground_point_t reference_path[] = {
+    {1.5632601f, 0.0016477f},  /* 0 Start */
+    {1.6796645f, 0.0082257f},
+    {1.8141830f, 0.0000000f},  /* 2 Double bend into the long straight */
+    {1.9678449f, 0.1076192f},  /* 3 Right straight */
+    {1.9667818f, 2.1462756f},  /* 4 Open polygon */
+    {2.1156437f, 2.2774191f},
+    {2.1061877f, 2.4963537f},
+    {1.9526352f, 2.6588504f},
+    {1.7309441f, 2.6550621f},
+    {1.5810988f, 2.4990287f},
+    {1.5913404f, 2.2739287f},
+    {1.7451932f, 2.1253882f},  /* 11 Neck */
+    {1.7463295f, 1.9037091f},  /* 12 Zigzag */
+    {1.6026957f, 1.7491569f},
+    {1.7658542f, 1.5936251f},
+    {1.6069233f, 1.4472098f},
+    {1.7599973f, 1.2947397f},
+    {1.6086619f, 1.1372677f},
+    {1.7606922f, 0.9727412f},  /* 18 U bend */
+    {1.7287184f, 0.8440132f},
+    {1.6300415f, 0.7301389f},
+    {1.4946046f, 0.7033656f},
+    {1.3854183f, 0.7406743f},
+    {1.3057900f, 0.8209407f},
+    {1.2677531f, 0.9586927f},  /* 24 Right-angle turns */
+    {1.0159022f, 0.9552609f},
+    {0.9992062f, 1.2024613f},
+    {1.2348750f, 1.2105259f},
+    {1.2299597f, 1.4648945f},
+    {0.9889487f, 1.4627888f},
+    {0.9978334f, 1.7135331f},
+    {1.2403286f, 1.7225129f},  /* 31 Centre straight */
+    {1.2667121f, 2.7316201f},  /* 32 Top horizontal */
+    {0.7748523f, 2.7324896f},  /* 33 Enter hexagon */
+    {0.5534952f, 2.6132145f},
+    {0.5447034f, 2.3682037f},
+    {0.7580417f, 2.2280008f},
+    {0.9669143f, 2.3484122f},
+    {0.9656935f, 2.5994005f},
+    {0.7748523f, 2.7324896f},  /* 39 Leave hexagon */
+    {0.2580156f, 2.7339934f},  /* 40 Approach square */
+    {0.2565333f, 1.9911561f},  /* 41 Enter square */
+    {0.2559012f, 1.7397299f},
+    {0.0054338f, 1.7388927f},
+    {0.0000000f, 1.9874063f},
+    {0.2565333f, 1.9911561f},  /* 45 Leave square */
+    {0.3826793f, 1.9899793f},  /* 46 Stop at short end */
+};
+
+#endif

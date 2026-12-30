@@ -11,6 +11,10 @@
 #ifndef LINE_FOLLOW_IMAGE_TX_ENABLE
 #define LINE_FOLLOW_IMAGE_TX_ENABLE 1U
 #endif
+/* 0 restores the original local line follower and original TC01 packets. */
+#ifndef LINE_FOLLOW_ROUTE_ENABLE
+#define LINE_FOLLOW_ROUTE_ENABLE 1U
+#endif
 #if LINE_FOLLOW_ENABLE && LINE_FOLLOW_IMAGE_TX_ENABLE
 void line_image_tx_poll(void);
 #endif
@@ -52,6 +56,10 @@ typedef struct {
     uint16_t exit_lost_frames;  // 连续看到分叉但缺少已锁出口的帧数
     uint8_t jump_state; // 0 normal, 1 research, 2 hold, 3 expired
     uint16_t jump_ms;
+    uint8_t route_state, route_visit, route_hits, route_flags;
+    uint16_t route_progress_cm, route_age_ms;
+    /* STM elapsed time, microseconds. Values saturate at 65535. */
+    uint16_t detect_us, route_us, work_us, control_us;
     float age_ms;  // 首帧前为 -1
 } line_follow_diagnostics_t;
 
@@ -60,6 +68,9 @@ void line_follow_get_diagnostics(line_follow_diagnostics_t *out);
 
 /** @brief 在 CPU0 上初始化底盘、IPM 和摄像头，随后可启动控制定时器。 */
 void line_follow_task_init(void);
+
+/* Call once after peripheral setup, just before enabling the PIT. */
+void line_follow_task_prepare_control(void);
 
 /** @brief 在 CPU0 主循环中尝试处理一张新图像。 */
 void line_follow_task_poll(void);

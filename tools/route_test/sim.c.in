@@ -1,0 +1,274 @@
+/* PC-only simulation. Compiled in a temporary directory, never by ADS. */
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
+#include "car_cfg.h"
+#include "line_follow_task.c"
+#include "courses.h"
+#include "geometry.h"
+
+#define SIM_CPM (CAR_ENCODER_COUNTS_PER_WHEEL_REV/(CAR_WHEEL_DIAMETER_M*3.14159265f))
+#define SIM_WIDTH CAR_EFFECTIVE_TRACK_WIDTH_M
+#define SIM_DT .010f
+
+uint32_t MODULE_STM0;
+uint8_t mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];
+motor_ctrl_t motor_left, motor_right;
+static int left_counts, right_counts;
+#if LINE_FOLLOW_IMAGE_TX_ENABLE
+static FILE *tc01;
+uint32_t wireless_uart_send_buffer(const uint8_t *data, uint32_t len)
+{
+    if (fwrite(data,1,len,tc01)!=len) exit(5);
+    return 0;
+}
+#endif
+void motor_ctrl_init(void) {}
+void drv_motor_set_duty(motor_info *m, uint32_t d) { (void)m; (void)d; }
+void drv_motor_get_encoder(motor_info *m)
+{
+    int *counts = m == &motor_left.info ? &left_counts : &right_counts;
+    m->encode = (int16_t)*counts;
+    *counts = 0;
+}
+void motor_ctrl(motor_ctrl_t *m, float v, float dt)
+{
+    (void)dt;
+    drv_motor_get_encoder(&m->info);
+    m->info.speed = (int16_t)-m->info.encode;
+    m->target_speed = v;
+}
+void lib_pid_reset(lib_pid_t *pid) { (void)pid; }
+
+static float envf(const char *key, float fallback)
+{
+    char *s = getenv(key);
+    return s ? (float)atof(s) : fallback;
+}
+
+static void sim_init(int visit)
+{
+    MODULE_STM0 = 0;
+    line_follow_task_init();
+#ifdef ROUTE_TESTING
+    /* Full mode always starts from the exact production reset state. */
+    if (visit) route_test_start((unsigned)visit);
+#else
+    (void)visit;
+#endif
+}
+
+static line_follow_diagnostics_t sim_tick(int frame_ready, int l, int r)
+{
+    MODULE_STM0 += 1000000U;
+    left_counts = -l;
+    right_counts = r;
+    if (frame_ready) {
+        line_follow_task_camera_edge(0);
+        line_follow_task_camera_edge(1);
+    }
+    line_follow_task_poll();
+    line_follow_task_control_tick();
+#if LINE_FOLLOW_IMAGE_TX_ENABLE
+    line_image_tx_poll();
+#endif
+    line_follow_diagnostics_t d;
+    line_follow_get_diagnostics(&d);
+    assert(d.left_speed==l && d.right_speed==r);
+    assert(isfinite(d.left_target) && isfinite(d.right_target));
+    if (!d.status) assert(!d.left_target && !d.right_target);
+    return d;
+}
+
+#ifdef ROUTE_TESTING
+#define STATE(d) ((int)(d).route_state)
+#define VISIT(d) ((int)(d).route_visit)
+#else
+#define STATE(d) 0
+#define VISIT(d) 0
+#endif
+
+static void sim_trace(int frame, float x, float y, float a, int gate, line_follow_diagnostics_t d)
+{
+    float u = -1, r = -1;
+    if (d.status) ipm_ground_to_uv(setpoint.command.aim_x, setpoint.command.aim_y, &u, &r);
+    printf("%d,%.5f,%.5f,%.3f,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.4f,%.4f,%d,%d,%.4f,%.4f,%.4f",
+           frame,x,y,a*57.29578f,gate,STATE(d),VISIT(d),(int)d.status,(int)d.reason,
+           (int)d.exit_mask,(int)d.locked_exit,u,r,d.left_target,d.right_target,
+           (int)d.pixel_count,(int)d.ground_count,d.junction_x_m,
+           setpoint.command.target_vel,setpoint.command.target_omega);
+#ifdef ROUTE_TESTING
+    printf(",%d,%d,%.3f,%d",(int)d.route_hits,(int)d.route_flags,
+           (double)d.route_progress_cm,(int)d.route_age_ms);
+#else
+    printf(",0,0,0,0");
+#endif
+    puts("");
+}
+
+static void sim_replay(void)
+{
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
+    int32_t h[4];
+    while (fread(h, sizeof h, 1, stdin) == 1) {
+        if (fread(mt9v03x_image_1, sizeof mt9v03x_image_1, 1, stdin) != 1) exit(3);
+        /* Repeat the available wheel sample for each nominal 10 ms tick.
+         * Keep the exact recorded frame timestamp. Rounding a 99.95 ms
+         * reception interval up to 100 ms would falsely trip the watchdog. */
+        int ticks = (h[1] + 500000) / 1000000;
+        if (ticks < 1) ticks = 1;
+        for (int t = 1; t < ticks; ++t) sim_tick(0, h[2], h[3]);
+        MODULE_STM0 += (uint32_t)(h[1] - ticks * 1000000);
+        sim_trace(h[0],0,0,0,-1,sim_tick(1,h[2],h[3]));
+    }
+}
+
+static void sim_tape(float scale, int radius, int no_tip)
+{
+    if (radius) {
+        for (int i = 1; i <= REF_END-no_tip; ++i) {
+            point_t a = reference_path[i-1], b = reference_path[i];
+            draw_segment((point_t){a.x*scale,a.y*scale}, (point_t){b.x*scale,b.y*scale}, radius);
+        }
+        return;
+    }
+    static uint8_t picture[1470][1150];
+    FILE *fp = fopen(getenv("SIM_MASK"),"rb");
+    if (!fp || fread(picture,1,sizeof picture,fp) != sizeof picture) exit(4);
+    fclose(fp);
+    for (int i=0;i<GRID;i++) {
+        int u = (int)floorf((i-GRID/2)/scale+50.f);
+        if ((unsigned)u>=1150) continue;
+        for (int j=0;j<GRID;j++) {
+            int v = (int)floorf(1420.f-(j-GRID/2)/scale);
+            if ((unsigned)v<1470 && picture[v][u]) {
+                if (no_tip && u>=188 && u<=285 && v>390 && v<457) continue;
+                tape[i][j] = 230;
+            }
+        }
+    }
+}
+
+/* Count every completed lap, including erroneous repeats. Require all vertices
+ * in order between repeated visits to the shared junction. */
+static int lap_step(float x, float y, int entry, int exit_visit, int *next)
+{
+    point_t goal=reference_path[*next];
+    if (hypotf(x-goal.x,y-goal.y)>=.115f) return 0;
+    if (*next<exit_visit) {
+        ++*next;
+        return 0;
+    }
+    *next=entry+1;
+    return 1;
+}
+
+static void sim_run(int start)
+{
+    int detail = (int)envf("SIM_TRACE",0), response=(int)envf("SIM_RESPONSE",1);
+    float scale=envf("SIM_SCALE",1), off=envf("SIM_OFF",0)*.01f;
+    float gain=1-.15f*response, lag=.04f+.04f*response;
+    float odom=envf("SIM_ODOM",1), gyro=envf("SIM_TURN",1);
+    float pitch=envf("SIM_PITCH",0), shift=envf("SIM_X",0);
+    float height=envf("SIM_HEIGHT",1), lateral=envf("SIM_LATERAL",1);
+    int dark=(int)envf("SIM_DARK",-1), freeze=(int)envf("SIM_FREEZE",-1);
+    int max_frames=(int)envf("SIM_LIMIT",4800);
+    int duration=(int)envf("SIM_DURATION",0), stall=(int)envf("SIM_STALL",-1);
+    sim_tape(scale,(int)envf("SIM_RADIUS",0),(int)envf("SIM_NO_TIP",0));
+    for (int r=0;r<120;r++) for (int c=0;c<188;c++) {
+        point_t *p=&ground[r][c];
+        if (ipm_uv_to_ground(c+shift,r+pitch,p)!=IPM_OK) *p=(point_t){10,10};
+        p->x*=height; p->y*=height*lateral;
+    }
+
+    int straight=start==0 || start==3;
+    point_t a=reference_path[straight?start:start-1],b=reference_path[straight?start+1:start];
+    float heading=atan2f(b.y-a.y,b.x-a.x);
+    float back=envf("SIM_BACK",straight?0:(start==REF_CENTRE?.17f:.36f));
+    float x=((straight?a.x:b.x)-back*cosf(heading))*scale-off*sinf(heading);
+    float y=((straight?a.y:b.y)-back*sinf(heading))*scale+off*cosf(heading);
+    heading+=envf("SIM_YAW",0)*.01745329252f;
+    float v=0,w=0,cmd_v=0,cmd_w=0,travel=0;
+    float frac_l=0,frac_r=0;
+    int gate=start,stop=0,total_stops=0,success=0,backtrack=0,frame=0,hexes=0,squares=0;
+    int next_hex=REF_HEX_IN, next_square=REF_SQUARE_IN, stopped_in_zone=0;
+    line_follow_diagnostics_t d={0};
+    for (frame=0;frame<max_frames;frame++) {
+        for (int sub=0;sub<2;sub++) {
+            float ds=v*SIM_DT, da=w*SIM_DT;
+            x+=ds*cosf(heading+.5f*da); y+=ds*sinf(heading+.5f*da);
+            heading+=da; travel+=ds;
+            v+=(cmd_v-v)*(SIM_DT/lag);
+            w+=(gain*cmd_w-w)*(SIM_DT/lag);
+            frac_l+=(ds-.5f*SIM_WIDTH*da*gyro)*SIM_CPM*odom;
+            frac_r+=(ds+.5f*SIM_WIDTH*da*gyro)*SIM_CPM*odom;
+            int l=(int)roundf(frac_l), r=(int)roundf(frac_r);
+            frac_l-=l; frac_r-=r;
+            int fresh=sub && (freeze<0 || frame<freeze || (duration && frame-freeze>=duration));
+            if (fresh) {
+                if (dark>=0 && frame>=dark && (!duration || frame-dark<duration))
+                    memset(mt9v03x_image_1,0,sizeof mt9v03x_image_1);
+                else render(x,y,heading,1);
+            }
+            if (sub && frame==stall) MODULE_STM0+=10000000U;
+            d=sim_tick(fresh,l,r);
+            if (sub && frame==stall) assert(!d.status);
+            float left=d.left_target/(SIM_DT*SIM_CPM),right=d.right_target/(SIM_DT*SIM_CPM);
+            cmd_v=.5f*(left+right);
+            cmd_w=(right-left)/SIM_WIDTH;
+        }
+        /* Progress is an independent geometric check. No truth is fed to the firmware. */
+        float X=x/scale,Y=y/scale;
+        if (gate<REF_END) {
+            point_t target=reference_path[gate];
+            float radius=gate>=33?.115f:.14f;
+            if(hypotf(X-target.x,Y-target.y)<radius) gate++;
+        }
+        hexes+=lap_step(X,Y,REF_HEX_IN,REF_HEX_OUT,&next_hex);
+        squares+=lap_step(X,Y,REF_SQUARE_IN,REF_SQUARE_OUT,&next_square);
+        if (squares && Y>2.165f && X<.45f) backtrack=1;
+        if (detail) sim_trace(frame,x,y,heading,gate,d);
+        if (d.status) stop=0;
+        else { stop++; total_stops++; }
+        if (!d.status && d.reason==STOP_FINISH && gate==REF_END &&
+            hexes==(start<=REF_HEX_IN) && squares==1 &&
+            X>.284f && X<=.3956f && fabsf(Y-1.991156f)<.0604f) ++stopped_in_zone;
+        else stopped_in_zone=0;
+        if (stopped_in_zone>=20) {
+            success=1;
+            break;
+        }
+        if (backtrack || hexes>1 || squares>1 || stop>=60 || fabsf(X)>3.3f || fabsf(Y)>3.3f)
+            break;
+    }
+    if (!detail) printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.5f,%.5f,%.2f,%.4f,%.4f\n",
+        success,gate,hexes,squares,backtrack,STATE(d),VISIT(d),(int)d.reason,
+        frame<max_frames?frame:max_frames-1,stop,total_stops,x,y,heading*57.29578f,travel,
+        hypotf(x-reference_path[REF_END].x*scale,y-reference_path[REF_END].y*scale));
+}
+
+int main(void)
+{
+#if LINE_FOLLOW_IMAGE_TX_ENABLE
+    tc01=fopen("simulation.tc01","wb");
+    if (!tc01) return 5;
+#endif
+    int start=(int)envf("SIM_START",0);
+    sim_init(start);
+    if (envf("SIM_REPLAY",0)) sim_replay();
+    else sim_run(start);
+#if LINE_FOLLOW_IMAGE_TX_ENABLE
+    if (fclose(tc01)) return 5;
+#endif
+    return 0;
+}
+
