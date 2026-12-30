@@ -348,6 +348,46 @@ static uint8_t rm_drive(line_follow_setpoint_t *next)
     return 1U;
 }
 
+/* Cruise only on a measured straight. The planned next bend can reduce
+ * the clearance, but the map alone can never enable full speed. Distances
+ * below use the entire observed trace, without changing the steering aim. */
+static float rm_line_speed(const line_follow_setpoint_t *next, size_t n, size_t used)
+{
+    if (rm.hits < 3U) return .225f;
+    if (rm.visit >= 17U && rm.visit <= 24U) return .245f;
+    const float normal = .30f;
+    if (rm.state != RM_TRACK || rm.visit >= 32U || rm.hits < 5U ||
+        next->diag.exit_mask || next->diag.junction_x_m > 0.0f || n < 12U)
+        return normal;
+
+    float clear = route_map[rm.visit+1U].s - rm.s;
+    if (clear <= .20f) return normal;
+    ipm_ground_point_t first = ground_path[0], near_pt = ground_path[used-1U];
+    float span = near_pt.x - first.x;
+    if (near_pt.x < .185f || span < .08f) return normal;
+    float slope = (near_pt.y-first.y)/span;
+    float lateral = fabsf(first.y + slope*(.16f-first.x));
+    if (fabsf(slope) >= .42f || lateral >= .055f) return normal;
+
+    float last_x = first.x;
+    for (size_t i=1U; i<n; ++i)
+    {
+        ipm_ground_point_t p = ground_path[i];
+        if (p.x <= last_x || p.x-last_x > .060f ||
+            fabsf(p.y-first.y-slope*(p.x-first.x)) > .014f) break;
+        last_x = p.x;
+        if (last_x >= .32f) break;
+    }
+    /* Taper over the last 12 cm of preview, and as lateral error grows.
+     * The normal angular-rate and chassis acceleration limits still apply. */
+    clear = fminf(clear,last_x);
+    float gain = fminf(1.0f,(clear-.20f)/.12f);
+    gain = fminf(gain,(.42f-fabsf(slope))/.20f);
+    gain = fminf(gain,(.055f-lateral)/.022f);
+    float cruise = CAR_DRIVE_CRUISE_COUNTS_10MS * 100.0f * RM_COUNT_M;
+    return normal + fmaxf(0.0f,gain)*(cruise-normal);
+}
+
 /* Follow the observed near strip on ordinary straights and bends.
  * Use only the continuous part before a junction. Never append
  * a junction centre or branch to this candidate. A short bright speck, a
@@ -388,8 +428,7 @@ static uint8_t rm_line_command(const line_follow_setpoint_t *next,
     pure_pursuit_state_t state = {0};
     pure_pursuit_config_t cfg = pursuit_cfg;
     cfg.lookahead_m = .160f;
-    cfg.cruise_speed_mps = cfg.junction_speed_mps = rm.hits < 3U ? .225f :
-        (rm.visit >= 17U && rm.visit <= 24U ? .245f : .30f);
+    cfg.cruise_speed_mps = cfg.junction_speed_mps = rm_line_speed(next,n,used);
     if (pure_pursuit_update(&state,&cfg,ground_path,used,NULL,cmd) != PURE_PURSUIT_TRACK)
         return 0U;
     if (rm.hits >= 5U && cmd->aim_x*cmd->aim_x+cmd->aim_y*cmd->aim_y < .14f*.14f)

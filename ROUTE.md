@@ -5,15 +5,21 @@
 ## 烧录和发车
 
 1. 先架空驱动轮或断开电机电源。启动后会自动驱动，关闭上位机不会停车。
-2. 用 [V9 烧录文件](Release/TC264_route_lock_v9.hex)。[V8](Release/TC264_route_lock_v8.hex) 保留用于回退。也可以在 ADS 使用当前工程的 `Debug/Seekfree_TC264_DualCam_Opensource_Library.elf`。若停在 `core0_main`，确认安全后按 F8 继续。
+2. 用 [V10 烧录文件](Release/TC264_route_lock_v10.hex)。[V9](Release/TC264_route_lock_v9.hex) 保留用于回退。也可以在 ADS 使用当前工程的 `Debug/Seekfree_TC264_DualCam_Opensource_Library.elf`。若停在 `core0_main`，确认安全后按 F8 继续。
 3. 需要图传时在项目根目录运行 `python3.13 tools/track_view.py COM5 --baud 460800`。本机接收器是 COM5，Infineon 调试器是 COM6。重插后可用 `python3.13 -m serial.tools.list_ports -v` 核对。记录默认存到 `E:\TC264_runs` 下按时间命名的子目录。
 4. 如果用 AURIXFlasher 的 `-ver on -start off`，校验结束后芯片保持暂停。关掉车电源，拔掉烧录器与车板间的调试线，确认主板已断电。把车放回起点，沿最初一段短白线朝右侧长直道入口对齐。清空行车区域后用电池重新上电。完成或保护锁停后，回起点复位才能重新开始。
 
-在项目根目录的 PowerShell 中执行下列命令即可烧录并校验。先确认驱动轮已架空或电机已断电。
+在本机任意目录的 PowerShell 中执行下列命令即可烧录并校验。先确认驱动轮已架空或电机已断电。
 
 ```powershell
-& "D:\AURIX-Studio-1.10.40\tools\AurixFlasherSoftwareTool_v3.0.18\AURIXFlasher.exe" -hex (Resolve-Path ".\Release\TC264_route_lock_v9.hex").Path -ver on -start off
+& "D:\AURIX-Studio-1.10.40\tools\AurixFlasherSoftwareTool_v3.0.18\AURIXFlasher.exe" -hex "D:\Projects\Tc264_smartCar-main\Tc264_smartCar-main\Release\TC264_route_lock_v10.hex" -ver on -start off
 ```
+
+## V10 直道提速
+
+- 每 10 ms 的编码计数目标在 `code/car_cfg.h` 中设置。单轮非零下限保持 102，直道中心巡航为 210（约 0.677 m/s），单轮上限为 300。急弯允许内轮停转，终点和异常保护仍可让双轮停车。
+- 普通路段上，白线连续、方向稳定、地图匹配充分且前方没有岔口时才加速。用可见直线长度和到下一处地图转角的估计距离中较短的一项控制速度。距离从 32 cm 缩短到 20 cm 时逐步降回原速度，偏离白线时也会降速。六边形和方框沿用 V9 的选路和速度指令。
+- 直道纠偏时两轮目标会有差异。上位机 I0、I2 显示左右轮目标，I1、I3 显示实测值。旧录像只能核对新控制器发出的指令，实际轮速和弯前减速效果需要上车确认。
 
 ## V9 普通路段优先跟白线
 
