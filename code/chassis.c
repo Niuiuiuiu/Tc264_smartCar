@@ -106,12 +106,11 @@ void chassis_ctrl(float target_vel, float target_omega, float dt)
     {
         float raw_high = hi;
         float scaled = floor_count / fmaxf(.01f,ratio);
-        /* Leave the full differential for genuinely hard steering. For
-         * smaller corrections, reserve 1/4 of unused differential headroom
-         * and never amplify a tiny requested difference by more than 1.8. */
+        /* Scale the small-error differential with the running floor so
+         * doubling that floor does not halve the steering response. */
         float delta = hi-lo;
         float room = CAR_DRIVE_MAX_COUNTS_10MS - floor_count;
-        float bound = floor_count + fminf(1.8f*delta,.75f*room+.25f*delta);
+        float bound = floor_count + fminf(2.1f*delta,.75f*room+.25f*delta);
         hi = fmaxf(hi,fminf(scaled,bound));
         /* Ease the outer wheel down during pivot confirmation, before the
          * inner target steps from the running floor to zero. */
@@ -128,8 +127,13 @@ void chassis_ctrl(float target_vel, float target_omega, float dt)
     if (motion.side != side) prev_high = prev_low;
     lo = fminf(lo,prev_low + rise);
     hi = fminf(hi,prev_high + rise);
-    if (hi > lo && motion.side == side)
-        hi = fmaxf(hi,prev_high - CHASSIS_FALL_10MS*interval);
+    /* Permit common braking on both wheels. Holding the outside wheel
+     * at cruise while the inside drops to its floor creates an unwanted turn. */
+    if (hi > lo && motion.side == side && !pivot)
+    {
+        float drop = fmaxf(CHASSIS_FALL_10MS*interval,prev_low-lo);
+        hi = fmaxf(hi,prev_high-drop);
+    }
     if (left == right) hi = lo;
     motion.low = lo;
     motion.high = hi;

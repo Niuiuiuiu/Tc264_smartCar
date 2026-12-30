@@ -1,4 +1,4 @@
-/* Offline, real TC01 observations only. No vehicle motion or generated images. */
+/* TC01 recordings and controller boundary checks. No vehicle motion model. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,9 +11,94 @@
 uint32_t MODULE_STM0;
 uint8_t mt9v03x_image_1[MT9V03X_1_H][MT9V03X_1_W];
 motor_ctrl_t motor_left, motor_right;
-void chassis_init(void) {}
-void chassis_stop(void) {}
-void chassis_ctrl(float v, float w, float dt) { (void)v; (void)w; (void)dt; }
+/* Check the real wheel allocator without a motor or motion model. */
+void motor_ctrl_init(void) {}
+void motor_ctrl(motor_ctrl_t *m, float v, float dt) { (void)dt; m->target_speed=v; }
+void drv_motor_set_duty(motor_info *m, uint32_t d) { (void)m; (void)d; }
+void drv_motor_get_encoder(motor_info *m) { (void)m; }
+void lib_pid_reset(lib_pid_t *pid) { (void)pid; }
+
+static void check_drive(void)
+{
+    const float unit = 100.0f * RM_COUNT_M;
+    chassis_init();
+    chassis_ctrl(.1f,0.0f,.01f);
+    assert(motor_left.target_speed==120 && motor_right.target_speed==-120);
+    for (int i=0; i<40; ++i)
+        chassis_ctrl(CAR_DRIVE_CRUISE_COUNTS_10MS*unit,0.0f,.01f);
+    assert(fabsf(motor_left.target_speed-250)<.001f && fabsf(motor_right.target_speed+250)<.001f);
+    chassis_ctrl(.30f,.05f,.01f);
+    assert(motor_left.target_speed==120 && -motor_right.target_speed<130);
+    for (int sign=-1; sign<=1; sign+=2)
+    {
+        for (int i=0; i<40; ++i) chassis_ctrl(550*unit,sign*2.0f,.01f);
+        float left=motor_left.target_speed, right=-motor_right.target_speed;
+        assert((sign>0 ? right : left)==250 && fminf(left,right)>=120);
+        chassis_ctrl(.10f,sign*2.0f,.01f);
+        assert((sign>0 ? motor_left.target_speed : motor_right.target_speed)==0);
+        assert((sign>0 ? -motor_right.target_speed : motor_left.target_speed)==120);
+        chassis_stop();
+        assert(motor_left.target_speed==0 && motor_right.target_speed==0);
+    }
+}
+
+/* Boundary checks on a locked endpoint. No extra frames or inferred
+ * vehicle motion are appended to the recorded run. */
+static void check_tail(void)
+{
+    route_reset();
+    sq_state.phase=SQ_LOCKED;
+    sq_state.tracked=4;
+    sq_state.dx=.045f;
+    sq_arm_tail(10,.045f,0);
+    assert(!sq_state.tail); /* First pass not complete. */
+    sq_state.crossed=1;
+    sq_arm_tail(10,.045f,0);
+    assert(sq_state.tail);
+    const sq_state_t saved=sq_state;
+    line_follow_setpoint_t next={0};
+    route_square_update(&next,.030f,0.0f,70);
+    assert(sq_state.phase==SQ_LOCKED && sq_state.lost_frames && next.status && !next.diag.reason);
+    route_square_update(&next,.016f,0.0f,90);
+    assert(sq_state.phase==SQ_FINISHED && !next.status && next.diag.reason==STOP_FINISH);
+    route_square_update(&next,0,0,110);
+    assert(sq_state.phase==SQ_FINISHED && !next.status);
+    sq_state=saved;
+    route_square_update(&next,0,0,161);
+    assert(sq_state.phase==SQ_GUARD && next.diag.reason==STOP_EXIT_LOST);
+    sq_state=saved;
+    sq_state.tail_budget=.001f;
+    route_square_update(&next,.005f,0,30);
+    assert(sq_state.phase==SQ_GUARD && next.diag.reason==STOP_EXIT_LOST);
+    sq_state=saved;
+    route_square_update(&next,.051f,0,30);
+    assert(sq_state.phase==SQ_GUARD && next.diag.reason==STOP_INVALID_PARAM);
+
+    /* Empty input for the entire mapped stub. Exercise the same publication
+     * path as a frame with no line points, including the final stop latch. */
+    route_reset();
+    rm.state=RM_LOCK;
+    rm.visit=45;
+    rm.valid=1;
+    sq_state.phase=SQ_LOCKED;
+    sq_state.crossed=1;
+    sq_state.dx=route_map[46].s-route_map[45].s;
+    sq_start_tail(0);
+    const float increments[]={.030f,.030f,.030f,.030f,.007f};
+    for (unsigned i=0; i<5; ++i)
+    {
+        rm.ds=increments[i];
+        rm.ms+=50;
+        rm.flags=RM_ODOM;
+        next=(line_follow_setpoint_t){0};
+        next.diag.reason=STOP_NO_LINE;
+        route_publish(&next);
+        assert((rm.flags & (RM_EXIT|RM_PREDICT))==(RM_EXIT|RM_PREDICT));
+        if (i<4) assert(rm.state==RM_LOCK && next.status && !next.diag.reason);
+    }
+    assert(rm.state==RM_FINISH && rm.visit==46 && !next.status && next.diag.reason==STOP_FINISH);
+    assert(!setpoint.command.target_vel && !setpoint.command.target_omega);
+}
 
 typedef struct {
     uint32_t id, tick;
@@ -49,9 +134,12 @@ int main(int argc, char **argv)
 #endif
     assert(argc==2 && sizeof(observation_t)==24);
     ipm_init();
+    check_drive();
     check_stops();
+    check_tail();
     route_reset();
     unsigned track=!strcmp(argv[1],"track"), corner=!strcmp(argv[1],"corner");
+    unsigned bar=!strcmp(argv[1],"bar");
     if (track)
         rm_start(26,.05f); /* This clip has zero map hits. No global pose replay. */
     else if (corner)
@@ -62,7 +150,7 @@ int main(int argc, char **argv)
     }
     else
     {
-        assert(!strcmp(argv[1],"search"));
+        assert(bar || !strcmp(argv[1],"search"));
         /* Start at the observed 6 -> 7 transition. TC01 does not include
          * the exact internal distance or yaw, so use the search thresholds. */
         rm.state=RM_SEEK;
@@ -100,6 +188,23 @@ int main(int argc, char **argv)
             assert(!f.hits);
             rm.hits=f.hits;
             rm_select_track(&next);
+        }
+        else if (bar)
+        {
+            /* Inspect the independent crossing detector on real frames.
+             * Do not feed the cap detector's result into this check. */
+            sq_state.trip+=rm.ds;
+            sq_state.turn+=rm.da;
+            if (sq_state.confirm) sq_predict(rm.ds,rm.da);
+            sq_tip_t tip=sq_return_tip();
+            sq_acquire(&next,&tip,1U,rm.ms);
+            rm.state=RM_SQUARE_IN+sq_state.phase;
+            if (sq_state.phase==SQ_LOCKED)
+            {
+                assert(sq_state.tail && !sq_state.tracked && sq_state.return_bar);
+                assert(fabsf(sq_state.length-.126f)<.001f);
+                sq_drive_tip(&next,0U,rm.ms);
+            }
         }
         else
             route_publish(&next);

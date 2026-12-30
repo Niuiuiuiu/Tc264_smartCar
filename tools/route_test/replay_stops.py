@@ -31,7 +31,7 @@ def compile_replay(work):
            "-I.", "-I" + str(code), "-DLINE_FOLLOW_IMAGE_TX_ENABLE=0"]
     cmd += ["-I" + str(p) for p in (code / "Lib").iterdir() if p.is_dir()]
     cmd += ["-o", str(exe), "replay_stops.c"]
-    cmd += [str(code / p) for p in ("line_detect.c", "pure_pursuit.c", "ipm.c")]
+    cmd += [str(code / p) for p in ("line_detect.c", "pure_pursuit.c", "ipm.c", "chassis.c")]
     subprocess.run(cmd + ["-lm"], cwd=work, check=True)
     return exe
 
@@ -87,9 +87,16 @@ def verify(exe, path):
 
     finish = replay(exe, runs[0], "search", 1806, 1867)
     assert finish[1819][state] == 8 and finish[1819][lock] == 2
-    assert all(r[status] and not r[reason] for fid, r in finish.items() if fid < 1867)
-    assert finish[1867][:3] == (9, 0, 8)
-    print("PASS  Run 1  terminal lock 1819, finish 1867")
+    assert all(r[status] and not r[reason] for r in finish.values())
+    # The old vehicle stopped here. There is no measured travel to the cap afterwards.
+    assert finish[1867][state] == 8 and int(finish[1867][flags]) & 4
+    assert finish[1867][lock] == 2
+    print("PASS  Run 1  lock at 1819, continue on encoders at old stop 1867")
+    bar = replay(exe, runs[0], "bar", 1806, 1837)
+    assert all(r[state] == 7 for fid, r in bar.items() if fid < 1837)
+    assert bar[1837][state] == 8 and bar[1837][lock] == 2
+    print("PASS  Run 1  independent return crossing confirmation at 1837")
+    print("PASS  Wheel targets, endpoint, travel bounds, stall and fault stops")
 
 
 if __name__ == "__main__":

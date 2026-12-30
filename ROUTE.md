@@ -5,15 +5,33 @@
 ## 烧录和发车
 
 1. 先架空驱动轮或断开电机电源。启动后会自动驱动，关闭上位机不会停车。
-2. 用 [V10 烧录文件](Release/TC264_route_lock_v10.hex)。[V9](Release/TC264_route_lock_v9.hex) 保留用于回退。也可以在 ADS 使用当前工程的 `Debug/Seekfree_TC264_DualCam_Opensource_Library.elf`。若停在 `core0_main`，确认安全后按 F8 继续。
+2. 用 [V13 烧录文件](Release/TC264_route_lock_v13.hex)。[V12](Release/TC264_route_lock_v12.hex) 保留用于回退。也可以在 ADS 使用当前工程的 `Debug/Seekfree_TC264_DualCam_Opensource_Library.elf`。若停在 `core0_main`，确认安全后按 F8 继续。
 3. 需要图传时在项目根目录运行 `python3.13 tools/track_view.py COM5 --baud 460800`。本机接收器是 COM5，Infineon 调试器是 COM6。重插后可用 `python3.13 -m serial.tools.list_ports -v` 核对。记录默认存到 `E:\TC264_runs` 下按时间命名的子目录。
 4. 如果用 AURIXFlasher 的 `-ver on -start off`，校验结束后芯片保持暂停。关掉车电源，拔掉烧录器与车板间的调试线，确认主板已断电。把车放回起点，沿最初一段短白线朝右侧长直道入口对齐。清空行车区域后用电池重新上电。完成或保护锁停后，回起点复位才能重新开始。
 
 在本机任意目录的 PowerShell 中执行下列命令即可烧录并校验。先确认驱动轮已架空或电机已断电。
 
 ```powershell
-& "D:\AURIX-Studio-1.10.40\tools\AurixFlasherSoftwareTool_v3.0.18\AURIXFlasher.exe" -hex "D:\Projects\Tc264_smartCar-main\Tc264_smartCar-main\Release\TC264_route_lock_v10.hex" -ver on -start off
+& "D:\AURIX-Studio-1.10.40\tools\AurixFlasherSoftwareTool_v3.0.18\AURIXFlasher.exe" -hex "D:\Projects\Tc264_smartCar-main\Tc264_smartCar-main\Release\TC264_route_lock_v13.hex" -ver on -start off
 ```
+
+## V13 方框最后一弯
+
+最后一个右直角优先瞄准相连的右侧出弯白线。短暂丢点时延续已确认的右转指令，最长 160 ms、3.5 cm 或 0.55 rad，任一达到就退出延续。保留 V12 的 250/120 轮速配置和终点补走。
+
+## V12 降速版
+
+直道巡航和单轮上限均为 250 个编码计数/10 ms。弯道非零单轮目标最低 120，急弯允许停内轮。保留 V11 的方框出口锁定和终点编码器补走。
+
+## V11 方框出口到短白线终点
+
+- 首次过十字口仍直行进方框。绕完方框回到十字口，优先用连续两帧确认短白线端点。端点看不清时，只有行程和转角符合回程、来路和左右横杠都可见、连续两帧交点估计一致，才用交点及模型中的短边长度约 12.6 cm 推算终点。这个长度是估计值。
+- 上位机显示 `8 TIP LOCK` 后，确认车头已朝向短端时，控制器用左右轮编码器持续更新端点的相对位置。端点进入最后 8 cm 后只看编码器，白线退出画面也继续走到估计端点。不会在丢线处重新加上整条短边。到达时显示 `9 FINISH` 和 `I9=8`。
+- 收尾行程上限是启用时的前向剩余距离加 3.2 cm，整个收尾阶段最多 900 ms。150 ms 内没有前进 1 cm、偏离过大或超过行程上限会保护停车。未确定出口、相机断流、控制超时及编码器异常的保护保留。
+- 轮速目标按每 10 ms 的编码计数设置。直道中心巡航 500，单轮上限 500，所有行驶中的非零单轮目标最低 200，急弯内轮可以为 0。直线清晰且距下个转角至少 46 cm 才允许全速，接近 20 cm 时回到弯道控制。转向差速和加速限制会让单轮目标低于 500。
+- 500 按当前轮径和编码器换算约 1.61 m/s。首次试跑清空赛道和终点外的滑行区域，核对 I0、I2 的目标和 I1、I3 的实测轮速。实车打滑和断电滑行都会影响停点。
+
+按下方实录复核命令检查 V11 时，第 1 趟第 1819 帧锁定端点。单独核对回程十字口检测器，第 1834、1837 帧确认同一交点。第 1867 帧旧车已停车，V11 仍按编码器前进。录像没有此后的实际行驶数据，到达端点的停车条件由独立测试检查，需实车核对最终位置。
 
 ## V10 直道提速
 

@@ -29,9 +29,9 @@
 
 /* Wheel targets per 10 ms. Zero is reserved for stops and the inside
  * wheel of a tight bend. Keep the outer wheel within the speed envelope. */
-#define CAR_DRIVE_MIN_COUNTS_10MS  102.0f
-#define CAR_DRIVE_CRUISE_COUNTS_10MS 210.0f  // Straight-line centre speed before steering.
-#define CAR_DRIVE_MAX_COUNTS_10MS  300.0f
+#define CAR_DRIVE_MIN_COUNTS_10MS    120.0f
+#define CAR_DRIVE_CRUISE_COUNTS_10MS 250.0f  // Straight-line centre speed before steering.
+#define CAR_DRIVE_MAX_COUNTS_10MS    250.0f
 
 #define CAR_ENCODER_MAX_COUNTS_PER_DT  30000.0f  // 编码器每dt的最大脉冲数
 

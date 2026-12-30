@@ -361,7 +361,12 @@ static float rm_line_speed(const line_follow_setpoint_t *next, size_t n, size_t 
         return normal;
 
     float clear = route_map[rm.visit+1U].s - rm.s;
-    if (clear <= .20f) return normal;
+    /* 250 -> 120 at 14 counts/10 ms takes about 6 cm at the
+     * commanded wheel speeds. Leave another 20 cm for corner entry. */
+    const float slow_m = .20f, full_m = .46f;
+    /* Do not give a burst of throttle between successive short corners. */
+    if (clear <= slow_m || route_map[rm.visit+1U].s - route_map[rm.visit].s < full_m)
+        return normal;
     ipm_ground_point_t first = ground_path[0], near_pt = ground_path[used-1U];
     float span = near_pt.x - first.x;
     if (near_pt.x < .185f || span < .08f) return normal;
@@ -376,16 +381,19 @@ static float rm_line_speed(const line_follow_setpoint_t *next, size_t n, size_t 
         if (p.x <= last_x || p.x-last_x > .060f ||
             fabsf(p.y-first.y-slope*(p.x-first.x)) > .014f) break;
         last_x = p.x;
-        if (last_x >= .32f) break;
+        if (last_x >= full_m) break;
     }
-    /* Taper over the last 12 cm of preview, and as lateral error grows.
-     * The normal angular-rate and chassis acceleration limits still apply. */
+    /* Linear speed squared vs distance gives constant deceleration.
+     * A large heading or lateral error can only lower this ceiling. */
     clear = fminf(clear,last_x);
-    float gain = fminf(1.0f,(clear-.20f)/.12f);
-    gain = fminf(gain,(.42f-fabsf(slope))/.20f);
-    gain = fminf(gain,(.055f-lateral)/.022f);
-    float cruise = CAR_DRIVE_CRUISE_COUNTS_10MS * 100.0f * RM_COUNT_M;
-    return normal + fmaxf(0.0f,gain)*(cruise-normal);
+    if (clear <= slow_m) return normal;
+    float gain = fminf(1.0f,(clear-slow_m)/(full_m-slow_m));
+    float align = fminf(1.0f,(.42f-fabsf(slope))/.20f);
+    align = fminf(align,(.055f-lateral)/.022f);
+    const float cruise = CAR_DRIVE_CRUISE_COUNTS_10MS * 100.0f * RM_COUNT_M;
+    const float bend = CAR_DRIVE_MIN_COUNTS_10MS * 100.0f * RM_COUNT_M;
+    float ceiling = sqrtf(bend*bend + gain*(cruise*cruise-bend*bend));
+    return fminf(ceiling,normal + align*(cruise-normal));
 }
 
 /* Follow the observed near strip on ordinary straights and bends.
@@ -755,7 +763,13 @@ static void rm_square_update(line_follow_setpoint_t *next)
         rm.hits = phase == SQ_LOOP ? sq_state.first_seen :
             sq_state.tracked > 255U ? 255U : sq_state.tracked ? (uint8_t)sq_state.tracked : sq_state.confirm;
         if (phase == SQ_FINISHED) rm.visit = 46U;
-        else if (phase == SQ_LOCKED) rm.visit = 45U;
+        else if (phase == SQ_LOCKED)
+        {
+            rm.visit = 45U;
+            /* Expose progress along the short exit while the cap is hidden. */
+            if (sq_state.tail)
+                rm.s = fmaxf(rm.s,route_map[46].s - fmaxf(0.0f,sq_state.dx));
+        }
         else if (phase != SQ_GUARD)
             rm.visit = (uint8_t)(41U + (sq_state.turn < -.8f) +
                 (sq_state.turn < -2.35f) + (sq_state.turn < -3.93f));
